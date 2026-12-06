@@ -29,7 +29,7 @@ function perMessageBudget(app: MonshiApp, topics: boolean, auto: boolean): numbe
  * of claim 2 (getAutoReplySentAt + claimAutoReply) + send 2 (getEitaaAccessHash + Eitaa call) + save 2 = 13, plus 3
  * when the Eitaa token refreshes mid-send. The one product read per poll is taken before the loop.
  */
-const AUTO_REPLY_UNITS = 16; // + 2: each reply is stored before the send and gets its real id after
+const AUTO_REPLY_UNITS = 18; // + 2: each reply is stored before the send and gets its real id after; + 2: one send retry each
 
 // subrequests left for the jobs that run after this poll in the same cron tick
 export const CRON_RESERVE = 15;
@@ -91,9 +91,10 @@ export async function pollEitaa(app: MonshiApp, reserve = CRON_RESERVE): Promise
       return null;
     })
     : null;
-    for (const m of todo) {
-      // +1: the cursor write after the loop; the rest of the cron (store jobs, broadcast) keeps its share
-      if (app.apps.budget.remaining() < need + 1 + reserve) return void (await updateSession(app, s, { lastId: s.lastId }));
+    for (const [i, m] of todo.entries()) {
+      // +1: the cursor write after the loop; the rest of the cron (store jobs, broadcast) keeps its share — except for the
+      // first message: with the reserve held back a worst-case message might never fit, and the poll would stall silently
+      if (app.apps.budget.remaining() < need + 1 + (i ? reserve : 0)) return void (await updateSession(app, s, { lastId: s.lastId }));
       // Eitaa's own send time vs now: shows how much of a slow reply is Eitaa's delay and how much is ours
       if (m._ === 'message' && !m.pFlags?.out && m.date) console.log('📥 [Eitaa] message seen ' + Math.round(app.apps.now().getTime() / 1000 - m.date) + 's after it was sent');
       // not delivered to anyone: keep it for the next minute
@@ -186,6 +187,8 @@ async function downloadPhoto(app: MonshiApp, s: EitaaSession, m: any): Promise<I
   return new InputFile(new Uint8Array(r.bytes), 'receipt.jpg');
 }
 
+const RETRYABLE = /TimeoutError|NetworkError|network connection|fetch failed|HTTP 5\d\d/i;
+
 /** Text from the owner (reply bridge) to an Eitaa customer; returns the Eitaa message id. */
 export async function sendEitaaText(app: MonshiApp, chatId: number, text: string, entities?: MessageEntity[]): Promise<number> {
   const s = await loadSession(app);
@@ -194,14 +197,30 @@ export async function sendEitaaText(app: MonshiApp, chatId: number, text: string
   const accessHash = await app.db.getEitaaAccessHash(userId);
   if (!accessHash) throw new EitaaError('اطلاعات تماس این مشتری در ایتا ذخیره نشده؛ این بار از خود اپ ایتا جواب دهید');
   const ents = toEitaaEntities(entities);
-  const r = await call(app, s, 'messages.sendMessage', {
+  const params = {
     flags: ents.length ? 8 : 0, peer: { _: 'inputPeerUser', user_id: userId, access_hash: accessHash }, message: text, random_id: randomLong(),
     ...(ents.length ? { entities: ents } : {}),
-  }).catch((err) => {
+  };
+  const send = () => call(app, s, 'messages.sendMessage', params).catch((err) => {
     // a hash saved under another Eitaa login is useless; the customer's next message stores a fresh one
     if (/PEER_ID_INVALID|ACCESS_HASH/i.test(err?.message ?? '')) throw new EitaaError('اطلاعات تماس این مشتری قدیمی است؛ از خود اپ ایتا جواب دهید (با پیام بعدی مشتری درست می‌شود)');
     throw err;
   });
+  let r;
+  try {
+    r = await send();
+  } catch (err: any) {
+    // Eitaa often takes over 15 s (a few % of calls): one retry, with the same random_id so a first try that did get
+    // through is not sent twice (Telegram's dedup; RANDOM_ID_DUPLICATE = it was)
+    if (!RETRYABLE.test(err?.message ?? '')) throw err;
+    console.warn('⏳ [Eitaa] send retried after:', err?.message);
+    try {
+      r = await send();
+    } catch (err2: any) {
+      if (/RANDOM_ID_DUPLICATE/i.test(err2?.message ?? '')) return -Date.now();
+      throw err2;
+    }
+  }
   const id = r.id ?? r.updates?.find((u: any) => u._ === 'updateMessageID')?.id;
   // unknown id: store under a unique negative one so the row can't collide with a real message
   return typeof id === 'number' ? id : -Date.now();

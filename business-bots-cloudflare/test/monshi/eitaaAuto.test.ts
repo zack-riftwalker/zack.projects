@@ -359,6 +359,39 @@ describe('Eitaa auto-reply: the owner steps in', () => {
     expect(q(t.monshiDb, "SELECT telegram_message_id AS mid FROM messages WHERE direction = 'out'")).toEqual([{ mid: 50 }]);
   });
 
+  it('Eitaa timing out on a send → one retry with the same random_id; the reply goes out', async () => {
+    const { t, e } = await setup();
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);
+    incoming(e, [[1, '1']]);
+    e.respond('messages.sendMessage', () => { throw new DOMException('The operation timed out.', 'TimeoutError'); });
+    ack(e, 50);
+    await t.cron();
+    const out = sends(e);
+    expect(out).toHaveLength(2);
+    expect(out[1].random_id).toBe(out[0].random_id);
+    expect(out[1].message).toContain('📦 جمینای');
+    expect(q(t.monshiDb, "SELECT telegram_message_id AS mid FROM messages WHERE direction = 'out'")).toEqual([{ mid: 50 }]);
+  });
+
+  it('a non-network Eitaa error is not retried', async () => {
+    const { t, e } = await setup();
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);
+    incoming(e, [[1, '1']]);
+    e.respond('messages.sendMessage', { _: 'rpc_error', error_code: 400, error_message: 'MESSAGE_TOO_LONG' });
+    await t.cron();
+    expect(sends(e)).toHaveLength(1);
+  });
+
+  it('the cron fallback with topics on and two staff accounts still gets the first message through (no silent stall)', async () => {
+    const { t, e } = await setup();
+    q(t.monshiDb, "INSERT OR REPLACE INTO settings (key, value) VALUES ('topics_enabled', '1')");
+    incoming(e, [[1, 'سلام']]);
+    ack(e, 50);
+    await t.cron();
+    expect(sends(e)).toHaveLength(1); // the menu
+    expect(t.tg.calls.filter((c) => c.method === 'sendMessage' && String(c.payload.text).includes('📗'))).not.toHaveLength(0);
+  });
+
   it('a failed send leaves no stored reply', async () => {
     const { t, e } = await setup();
     incoming(e, [[1, 'سلام']]); // no sendMessage answer queued = network error
