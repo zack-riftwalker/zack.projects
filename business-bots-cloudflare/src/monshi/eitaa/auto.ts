@@ -89,21 +89,25 @@ export async function autoReply(
       if (item.key === 'eitaa_menu' && sent.includes('منو')) continue; // the 24 h menu just went out
       const claim = await rules.claimAutoReply(app, msg.chatId, item.key, item.cooldownHours);
       if (!claim) continue; // the same reply went out within the cooldown
+      // stored BEFORE the send (under a placeholder id): if this poll dies right after sending (a deploy) or another
+      // poll sees the echo first, the echo matches this text and is not taken for the owner typing (which pauses the chat)
+      const rowId = await app.db.saveMessage(msg.chatId, -Date.now() - Math.floor(Math.random() * 1000), 'out', 'text', item.built.text, EITAA_BCID).catch((err: any) => {
+        console.warn('Could not store the Eitaa auto-reply', err?.message ?? err);
+        return 0;
+      });
       let id: number;
       try {
         id = await sendEitaaText(app, msg.chatId, item.built.text, item.built.entities);
       } catch (err: any) {
         console.error('❌ [Eitaa] auto-reply ' + item.key + ' failed:', err?.message ?? err);
+        if (rowId) await app.db.deleteMessageRow(rowId).catch(() => {});
         await claim.release();
         break;
       }
       room--;
       sent.push(item.label);
-      try {
-        await app.db.saveMessage(msg.chatId, id, 'out', 'text', item.built.text, EITAA_BCID);
-      } catch (err: any) {
-        console.warn('Could not store the Eitaa auto-reply', err?.message ?? err);
-      }
+      // the real id; fails harmlessly when the echo was already stored under it
+      if (rowId && id > 0) await app.db.setMessageId(rowId, id).catch(() => {});
     }
     return reason ?? (sent.length ? '🤖 جواب خودکار رفت: ' + sent.join('، ') : null);
   } catch (err: any) {

@@ -239,6 +239,10 @@ export class MonshiDb {
 
   // ── messages ────────────────────────────────────────────────────────────
   /** The new row's id; 0 = duplicate (already stored). */
+  async setMessageId(rowId: number, telegramMessageId: number): Promise<void> {
+    await this.q('UPDATE messages SET telegram_message_id = ? WHERE id = ?', telegramMessageId, rowId).run();
+  }
+
   async deleteMessageRow(id: number): Promise<void> {
     await this.q('DELETE FROM messages WHERE id = ?', id).run();
   }

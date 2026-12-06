@@ -344,6 +344,28 @@ describe('Eitaa auto-reply: the owner steps in', () => {
     expect(q(t.monshiDb, "SELECT id FROM messages WHERE direction = 'owner'")).toHaveLength(0);
   });
 
+  it('the reply is stored before it is sent: a poll killed mid-reply (a deploy) cannot make its echo look like the owner', async () => {
+    const { t, e } = await setup();
+    incoming(e, [[1, 'سلام']]);
+    let storedAtSend: any[] = [];
+    e.respond('messages.sendMessage', () => {
+      storedAtSend = q(t.monshiDb, "SELECT telegram_message_id AS mid, text FROM messages WHERE direction = 'out'");
+      return { _: 'updateShortSentMessage', flags: 2, id: 50, pts: 1, pts_count: 1, date: 1 };
+    });
+    await t.cron();
+    expect(storedAtSend).toHaveLength(1);
+    expect(storedAtSend[0].mid).toBeLessThan(0); // placeholder until Eitaa answers
+    expect(storedAtSend[0].text).toBe(sends(e)[0].message);
+    expect(q(t.monshiDb, "SELECT telegram_message_id AS mid FROM messages WHERE direction = 'out'")).toEqual([{ mid: 50 }]);
+  });
+
+  it('a failed send leaves no stored reply', async () => {
+    const { t, e } = await setup();
+    incoming(e, [[1, 'سلام']]); // no sendMessage answer queued = network error
+    await t.cron();
+    expect(q(t.monshiDb, "SELECT id FROM messages WHERE direction = 'out'")).toHaveLength(0);
+  });
+
   it('our own echo when the sent id was unknown (fallback id) does not pause either', async () => {
     const { t, e } = await setup();
     incoming(e, [[1, 'سلام']]);

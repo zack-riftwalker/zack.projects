@@ -26,10 +26,10 @@ function perMessageBudget(app: MonshiApp, topics: boolean, auto: boolean): numbe
 
 /**
  * Extra worst case of the auto-reply for one message: rate-limit count (1) + up to 2 replies (new customer: menu + product)
- * of claim 2 (getAutoReplySentAt + claimAutoReply) + send 2 (getEitaaAccessHash + Eitaa call) + save 1 = 11, plus 3
+ * of claim 2 (getAutoReplySentAt + claimAutoReply) + send 2 (getEitaaAccessHash + Eitaa call) + save 2 = 13, plus 3
  * when the Eitaa token refreshes mid-send. The one product read per poll is taken before the loop.
  */
-const AUTO_REPLY_UNITS = 14;
+const AUTO_REPLY_UNITS = 16; // + 2: each reply is stored before the send and gets its real id after
 
 // subrequests left for the jobs that run after this poll in the same cron tick
 export const CRON_RESERVE = 15;
