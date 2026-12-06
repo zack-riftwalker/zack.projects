@@ -8,7 +8,7 @@ import * as rules from '../services/rules';
 import { utcIsoNow } from '../../lib/time';
 import { EITAA_BCID } from './client';
 import {
-  buildMenu, buildPayment, buildPrices, buildProductReply, DEFAULT_GREETING, loadEitaaProducts, matchMessage, type Built, type EitaaProduct,
+  buildMenu, buildPayment, buildPrices, buildProductReply, DEFAULT_GREETING, loadEitaaProducts, matchMessage, menuNumberOf, type Built, type EitaaProduct,
 } from './menu';
 import { sendEitaaText } from './poll';
 
@@ -63,7 +63,7 @@ export async function autoReply(
     plan.push({ ...menu(), key: 'eitaa_menu_auto', cooldownHours: 24 });
     if (m?.kind === 'menu') plan.push(menu());
     else if (m?.kind === 'prices') plan.push({ key: 'eitaa_prices', label: 'قیمت‌ها', built: buildPrices(state.products) });
-    else if (m?.kind === 'product') plan.push({ key: 'eitaa_p_' + m.product.id, label: cleanName(m.product.name), built: buildProductReply(m.product) });
+    else if (m?.kind === 'product') plan.push({ key: 'eitaa_p_' + m.product.id, label: cleanName(m.product.name), built: buildProductReply(m.product, menuNumberOf(state.products, m.product)) });
     else if (m?.kind === 'buy') {
       const name = cleanName(m.product.name);
       reason = '🛒 خرید از ایتا: ' + name;

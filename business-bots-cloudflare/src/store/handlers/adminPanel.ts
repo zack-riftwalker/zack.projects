@@ -2,6 +2,7 @@ import type { Bot } from 'grammy';
 import { Markup } from '../../lib/markup';
 import { MANUAL_PURCHASE_LABEL, REFERRAL_LABEL, REPORT_LABEL, SUPPLIER_LABEL } from '../labels';
 import { SOURCE_LINK_LABEL } from './sourceLink';
+import { PRODUCT_ORDER_LABEL, registerProductOrder } from './productOrder';
 import type { StoreContext } from '../types';
 
 const LABEL = {
@@ -16,6 +17,7 @@ const LABEL = {
   manualPurchase: MANUAL_PURCHASE_LABEL,
   supplier: SUPPLIER_LABEL,
   sourceLink: SOURCE_LINK_LABEL,
+  productOrder: PRODUCT_ORDER_LABEL,
 };
 
 /** Pressing any of these leaves a half-finished wizard instead of becoming its input. */
@@ -28,7 +30,7 @@ export function adminPanelKeyboard() {
     [LABEL.deactProduct, LABEL.discountCode],
     [LABEL.cardSettings, LABEL.referral],
     [LABEL.manualPurchase, LABEL.sourceLink],
-    [LABEL.supplier],
+    [LABEL.productOrder, LABEL.supplier],
   ]).resize();
 }
 
@@ -80,6 +82,8 @@ export function registerAdminPanelHandler(bot: Bot<StoreContext>, isAdmin: (id: 
     if (!isAdmin(ctx.from?.id)) return;
     await ctx.scene.enter('store-settings-wizard');
   });
+
+  registerProductOrder(bot, isAdmin);
 
   bot.hears(LABEL.sourceLink, async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return;

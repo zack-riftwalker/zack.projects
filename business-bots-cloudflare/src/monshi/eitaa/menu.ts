@@ -47,19 +47,33 @@ export function matchMessage(text: string | null | undefined, products: EitaaPro
   if (t === 'منو') return { kind: 'menu' };
   if (PRICE_WORDS.has(t)) return { kind: 'prices' };
   const find = (k: string) => (k ? products.find((p) => p.eitaa_keyword && normalizeKeyword(p.eitaa_keyword) === k) : undefined);
+  // a number = the product with that number in the menu (the available ones, in catalog order)
+  const findAny = (k: string) => {
+    const n = menuNumber(k);
+    return n ? products.filter(isAvailable)[n - 1] : find(k);
+  };
   if (t.startsWith('خرید ')) {
-    const p = find(t.slice(5));
+    const p = findAny(t.slice(5));
     return p ? { kind: 'buy', product: p } : null;
   }
   for (const prefix of ['شرایط ', 'قیمت ']) {
     if (t.startsWith(prefix)) {
-      const p = find(t.slice(prefix.length));
+      const p = findAny(t.slice(prefix.length));
       return p ? { kind: 'product', product: p } : null;
     }
   }
-  const p = find(t);
+  const p = findAny(t);
   return p ? { kind: 'product', product: p } : null;
 }
+
+/** «5», «۵», «٥», «5️⃣» → 5; anything else → 0 */
+function menuNumber(s: string): number {
+  const d = s.replace(/[\uFE0F\u20E3]/g, '').replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06f0)).replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x0660));
+  return /^\d{1,2}$/.test(d) ? Number(d) : 0;
+}
+
+/** 5 → 5️⃣, 12 → 1️⃣2️⃣ */
+const keycap = (n: number): string => [...String(n)].map((c) => c + '\uFE0F\u20E3').join('');
 
 // ─── builders ────────────────────────────────────────────────────────────────
 
@@ -76,44 +90,51 @@ class Out {
     this.text += s;
     return this;
   }
+  bold(s: string): this { return this.mark('bold', s); }
+  strike(s: string): this { return this.mark('strikethrough', s); }
+  private mark(type: 'bold' | 'strikethrough', s: string): this {
+    this.entities.push({ type, offset: this.text.length, length: s.length });
+    this.text += s;
+    return this;
+  }
   done(): Built { return { text: this.text, entities: this.entities }; }
 }
 
 /** the stock list stops (with a «…» line) before the whole text passes this many UTF-16 units */
 const STOCK_TEXT_LIMIT = 3500;
+const LINE = '━━━━━━━━━━━━━━';
 
-/** `tail` = units the rest of the message needs after the stock list, so the quick-reply section always fits */
+/** The numbered product list; `tail` = units the rest of the message needs after it, so the footer always fits. */
 function addStock(o: Out, products: EitaaProduct[], tail: number): void {
   const avail = products.filter(isAvailable);
   if (!avail.length) { o.add('📦 فعلاً محصولی موجود نیست.'); return; }
-  o.add('📦 موجودی امروز:');
+  o.add('🛍 محصولات امروز\n' + LINE);
   const limit = STOCK_TEXT_LIMIT - tail - 2;
-  for (const p of avail) {
-    const line = '\n• ' + cleanName(p.name) + ' — ' + formatPrice(p.price) + ' ت' + (hasCompareAt(p) ? ' 🔥' : '');
-    if (o.text.length + line.length > limit) { o.add('\n…'); break; }
-    o.add(line);
+  for (const [i, p] of avail.entries()) {
+    const rest = '\n      💰 ' + formatPrice(p.price) + ' تومان' + (hasCompareAt(p) ? ' 🔥 به‌جای ' : '');
+    const was = hasCompareAt(p) ? formatPrice(p.compare_at_price!) : '';
+    // RLM first: a line that starts with a Latin name would otherwise turn left-to-right
+    const head = '\n\u200f' + keycap(i + 1) + ' ';
+    if (o.text.length + head.length + cleanName(p.name).length + rest.length + was.length > limit) { o.add('\n…'); break; }
+    o.add(head).bold(cleanName(p.name)).add(rest);
+    if (was) o.strike(was);
   }
+  o.add('\n' + LINE);
 }
 
 export function buildMenu(greeting: string, products: EitaaProduct[]): Built {
   const o = new Out();
-  o.add(greeting + '\n\n');
-  const keywords = products.filter((p) => isAvailable(p) && p.eitaa_keyword?.trim()).map((p) => p.eitaa_keyword!.trim());
-  addStock(o, products, 120 + keywords.reduce((n, k) => n + k.length + 5, 0));
-  o.add('\n\n⚡️ جواب سریع (کپی کنید و بفرستید):\n');
-  if (keywords.length) {
-    keywords.forEach((k, i) => { if (i) o.add('  ·  '); o.code(k); });
-    o.add('\n');
-  }
-  o.code('قیمت').add(' ← لیست قیمت‌ها\n');
-  o.code('منو').add(' ← همین پیام\n\nیا سؤالتون رو بنویسید 🙂');
+  o.add(greeting + '\n' + LINE + '\n');
+  addStock(o, products, 160);
+  if (products.some(isAvailable)) o.add('\n👈 فقط «شماره»ی محصول را بفرستید\n      مثلاً ').code('1').add(' ← توضیحات و خرید\n' + LINE);
+  o.add('\n').code('منو').add(' · ').code('قیمت').add(' · یا سؤالتون رو بنویسید 🙂');
   return o.done();
 }
 
 export function buildPrices(products: EitaaProduct[]): Built {
   const o = new Out();
-  addStock(o, products, 30);
-  o.add('\n\n').code('منو').add(' ← منوی کامل');
+  addStock(o, products, 60);
+  o.add('\n👈 شماره‌ی محصول را بفرستید · ').code('منو').add(' ← منوی کامل');
   return o.done();
 }
 
@@ -130,7 +151,14 @@ function cutAtLine(text: string, entities: MessageEntity[], max: number): { text
   return { text: cut, entities: kept };
 }
 
-export function buildProductReply(product: EitaaProduct): Built {
+/** `number` = the product's number in the menu: the buy hint then uses it, so no keyword is needed */
+/** the product's number in the menu (1-based), or undefined when it isn't listed */
+export function menuNumberOf(products: EitaaProduct[], product: EitaaProduct): number | undefined {
+  const i = products.filter(isAvailable).findIndex((p) => p.id === product.id);
+  return i < 0 ? undefined : i + 1;
+}
+
+export function buildProductReply(product: EitaaProduct, number?: number): Built {
   const head = new RichText();
   head.add('📦 ' + cleanName(product.name) + '\n');
   const prices = priceLines(product);
@@ -139,7 +167,8 @@ export function buildProductReply(product: EitaaProduct): Built {
   head.add(prices + '\n' + (isAvailable(product) ? '✅ موجود' : '⛔️ فعلاً ناموجود'));
 
   const footer = new Out();
-  if (isAvailable(product) && product.eitaa_keyword?.trim()) footer.add('\n\n🛒 برای خرید بنویسید:  ').code('خرید ' + product.eitaa_keyword.trim());
+  const buyWord = number ? String(number) : product.eitaa_keyword?.trim();
+  if (isAvailable(product) && buyWord) footer.add('\n\n🛒 برای خرید بنویسید:  ').code('خرید ' + buyWord);
 
   let { text, entities } = head;
   const terms = product.terms_text?.trim() ? product.terms_text : null;

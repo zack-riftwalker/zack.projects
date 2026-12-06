@@ -314,6 +314,14 @@ export class StoreDb {
     await this.db.batch([this.q('UPDATE product_groups SET name = ? WHERE id = ?', name, groupId), this.syncOptionNamesStmt(groupId)]);
   }
 
+  /** The storefront order: standalone products and groups get 10, 20, 30… in the given order (one batch). */
+  async setCatalogOrder(entries: { kind: 'prod' | 'grp'; id: number }[]): Promise<void> {
+    if (!entries.length) return;
+    await this.db.batch(entries.map((e, i) => e.kind === 'prod'
+      ? this.q('UPDATE customer_products SET sort_order = ? WHERE id = ? AND group_id IS NULL', (i + 1) * 10, e.id)
+      : this.q('UPDATE product_groups SET sort_order = ? WHERE id = ?', (i + 1) * 10, e.id)));
+  }
+
   async setGroupSortOrder(groupId: number, sortOrder: number): Promise<void> {
     await this.q('UPDATE product_groups SET sort_order = ? WHERE id = ?', sortOrder, groupId).run();
   }

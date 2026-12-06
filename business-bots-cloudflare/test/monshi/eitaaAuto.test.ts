@@ -95,11 +95,12 @@ describe('Eitaa auto-reply: matching', () => {
     const [s] = sends(e);
     expect(s.flags & 8).toBe(8);
     expect(s.peer).toMatchObject({ _: 'inputPeerUser', access_hash: '777' + CUSTOMER });
-    expect(s.message).toContain('📦 موجودی امروز:');
-    expect(s.message).toContain('• GPT Plus — ' + fa(800000) + ' ت 🔥');
+    expect(s.message).toContain('🛍 محصولات امروز');
+    expect(s.message).toContain('2️⃣ GPT Plus\n      💰 ' + fa(800000) + ' تومان 🔥');
     expect(s.message).not.toContain('کلود');
-    expect(s.entities.map((x: any) => x._)).toEqual(['messageEntityCode', 'messageEntityCode', 'messageEntityCode', 'messageEntityCode']);
-    expect(s.entities.map((x: any) => s.message.slice(x.offset, x.offset + x.length))).toEqual(['جمینای', 'چت', 'قیمت', 'منو']);
+    const codes = s.entities.filter((x: any) => x._ === 'messageEntityCode');
+    expect(codes.map((x: any) => s.message.slice(x.offset, x.offset + x.length))).toEqual(['1', 'منو', 'قیمت']);
+    expect(s.entities.filter((x: any) => x._ === 'messageEntityBold')).toHaveLength(2);
     expect(one(t.monshiDb, "SELECT telegram_message_id AS id, business_connection_id AS b, text FROM messages WHERE direction = 'out'")).toMatchObject({ id: 50, b: 'eitaa' });
     expect(notifs(t)[0]).toContain('🤖 جواب خودکار رفت: منو');
   });
@@ -111,7 +112,7 @@ describe('Eitaa auto-reply: matching', () => {
     await t.cron();
     const out = sends(e);
     expect(out).toHaveLength(2);
-    expect(out[0].message).toContain('📦 موجودی امروز:');
+    expect(out[0].message).toContain('🛍 محصولات امروز');
     expect(out[1].message).toContain('📦 جمینای');
     expect(notifs(t)[0]).toContain('🤖 جواب خودکار رفت: منو، جمینای');
   });
@@ -127,7 +128,7 @@ describe('Eitaa auto-reply: matching', () => {
     expect(s.message).toContain('شرط ۱\nشرط ۲');
     const bold = s.entities.find((x: any) => x._ === 'messageEntityBold');
     expect(s.message.slice(bold.offset, bold.offset + bold.length)).toBe('شرط ۱');
-    expect(s.message).toContain('🛒 برای خرید بنویسید:  خرید جمینای');
+    expect(s.message).toContain('🛒 برای خرید بنویسید:  خرید 1');
     expect(notifs(t)[0]).toContain('🤖 جواب خودکار رفت: جمینای');
   });
 
@@ -159,6 +160,19 @@ describe('Eitaa auto-reply: matching', () => {
     const code = s.entities.find((x: any) => x._ === 'messageEntityCode');
     expect(s.message.slice(code.offset, code.offset + code.length)).toBe('6037991234567890');
     expect(notifs(t)[0]).toContain('🛒 خرید از ایتا: GPT Plus');
+  });
+
+  it('a bare number → that product; «خرید <number>» → the payment message', async () => {
+    const { t, e } = await setup();
+    q(t.storeDb, "INSERT INTO store_settings (id, card_number, card_holder_name) VALUES (1, '6037991234567890', 'زکریا')");
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);
+    incoming(e, [[1, '۲'], [2, 'خرید 2']], 3);
+    ack(e, 50, 51);
+    await run(t, 3);
+    const [p, b] = sends(e);
+    expect(p.message).toContain('📦 GPT Plus');
+    expect(p.message.endsWith('خرید 2')).toBe(true);
+    expect(b.message).toContain('✅ درخواست خرید «GPT Plus» ثبت شد.');
   });
 
   describe('a photo after «خرید» is the payment receipt', () => {
@@ -226,8 +240,8 @@ describe('Eitaa auto-reply: matching', () => {
     ack(e, 50, 51);
     await run(t, 3);
     const out = sends(e);
-    expect(out[0].message.startsWith('📦 موجودی امروز:')).toBe(true);
-    expect(out[1].message).toContain('⚡️ جواب سریع');
+    expect(out[0].message.startsWith('🛍 محصولات امروز')).toBe(true);
+    expect(out[1].message).toContain('👈 فقط «شماره»ی محصول را بفرستید');
   });
 
   it('sensitive messages and long questions get no auto-reply', async () => {
@@ -256,7 +270,7 @@ describe('Eitaa auto-reply: matching', () => {
     ack(e, 50);
     await t.cron();
     expect(sends(e)).toHaveLength(1);
-    expect(sends(e)[0].message).toContain('📦 موجودی امروز');
+    expect(sends(e)[0].message).toContain('🛍 محصولات امروز');
     expect(notifs(t)[0]).toContain('🤖 جواب خودکار رفت: منو');
     // asking for «منو» right after doesn't resend it inside the same hour, and a plain message stays quiet
     incoming(e, [[2, 'ممنون']]);
@@ -366,7 +380,7 @@ describe('Eitaa auto-reply: budget and failures', () => {
     e.respond('updates.getDifference', d, d, d, d);
     ack(e, 50, 51, 52, 53, 54, 55, 56);
     expect(await pollLeft(t)).toBeGreaterThanOrEqual(CRON_RESERVE);
-    expect(sends(e)[0].message).toContain('📦 موجودی امروز:'); // the new customer's menu …
+    expect(sends(e)[0].message).toContain('🛍 محصولات امروز'); // the new customer's menu …
     expect(sends(e)[1].message).toContain('📦 جمینای'); // … then the product reply
     await run(t, 4);
     expect(notifs(t)).toHaveLength(3);

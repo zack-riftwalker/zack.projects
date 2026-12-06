@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_REPLY_UNITS, buildMenu, buildPrices, buildProductReply, loadEitaaProducts, matchMessage, toEitaaEntities, type EitaaProduct } from '../../src/monshi/eitaa/menu';
+import { MAX_REPLY_UNITS, buildMenu, buildPrices, buildProductReply, loadEitaaProducts, matchMessage, menuNumberOf, toEitaaEntities, type EitaaProduct } from '../../src/monshi/eitaa/menu';
 import { makeTestEnv } from '../helpers/env';
 import { q } from '../helpers/seed';
 
@@ -48,34 +48,55 @@ describe('matchMessage', () => {
 });
 
 describe('buildMenu / buildPrices', () => {
-  it('stock lines for available products only; code entities exactly on the keywords', () => {
+  it('a numbered list of the available products: bold names, prices, the old price struck through on a sale', () => {
     const m = buildMenu('سلام 👋 خوش اومدید', ALL);
-    expect(m.text.startsWith('سلام 👋 خوش اومدید\n\n📦 موجودی امروز:\n')).toBe(true);
-    expect(m.text).toContain('• جمینای — ' + fa(500000) + ' ت\n');
-    expect(m.text).toContain('• GPT Plus — ' + fa(800000) + ' ت 🔥');
+    expect(m.text.startsWith('سلام 👋 خوش اومدید\n━━━━━━━━━━━━━━\n🛍 محصولات امروز\n')).toBe(true);
+    expect(m.text).toContain('\n\u200f1️⃣ جمینای\n      💰 ' + fa(500000) + ' تومان\n');
+    expect(m.text).toContain('\n\u200f2️⃣ GPT Plus\n      💰 ' + fa(800000) + ' تومان 🔥 به‌جای ' + fa(1000000));
+    expect(m.text).toContain('\u200f3️⃣ بدون کلمه'); // no keyword needed any more
     expect(m.text).not.toContain('کلود');
-    expect(m.text).not.toContain('‏');
-    expect(m.text).toContain('⚡️ جواب سریع (کپی کنید و بفرستید):\nجمینای  ·  چت جی\nقیمت ← لیست قیمت‌ها\nمنو ← همین پیام\n\nیا سؤالتون رو بنویسید 🙂');
-    expect(m.entities.every((e) => e.type === 'code')).toBe(true);
-    expect(m.entities.map((e) => slice(m.text, e))).toEqual(['جمینای', 'چت جی', 'قیمت', 'منو']);
+    expect(m.text).toContain('👈 فقط «شماره»ی محصول را بفرستید');
+    expect(m.text.endsWith('منو · قیمت · یا سؤالتون رو بنویسید 🙂')).toBe(true);
+    const by = (type: string) => m.entities.filter((e) => e.type === type).map((e) => slice(m.text, e));
+    expect(by('bold')).toEqual(['جمینای', 'GPT Plus', 'بدون کلمه']);
+    expect(by('strikethrough')).toEqual([fa(1000000)]);
+    expect(by('code')).toEqual(['1', 'منو', 'قیمت']);
   });
-  it('no products available / no keywords', () => {
-    expect(buildMenu('g', [OFF]).text).toContain('📦 فعلاً محصولی موجود نیست.');
-    const m = buildMenu('g', [NOKW]);
-    expect(m.text).toContain('• بدون کلمه');
-    expect(m.text).toContain('کپی کنید و بفرستید):\nقیمت ←');
-    expect(m.entities.map((e) => slice(m.text, e))).toEqual(['قیمت', 'منو']);
+  it('no products available', () => {
+    const m = buildMenu('g', [OFF]);
+    expect(m.text).toContain('📦 فعلاً محصولی موجود نیست.');
+    expect(m.text).not.toContain('شماره');
   });
-  it('entity offsets count UTF-16 units (emoji before the keywords)', () => {
+  it('entity offsets count UTF-16 units (emoji before the names)', () => {
     const m = buildMenu('🙂🙂 سلام', [GEM]);
     expect(slice(m.text, m.entities[0])).toBe('جمینای');
   });
-  it('the price list ends with the منو line', () => {
+  it('the price list: the same numbered list, ends with the منو line', () => {
     const m = buildPrices(ALL);
-    expect(m.text.startsWith('📦 موجودی امروز:')).toBe(true);
+    expect(m.text.startsWith('🛍 محصولات امروز')).toBe(true);
+    expect(m.text).toContain('\u200f2️⃣ GPT Plus');
     expect(m.text).not.toContain('کلود');
     expect(m.text.endsWith('منو ← منوی کامل')).toBe(true);
     expect(slice(m.text, m.entities.at(-1)!)).toBe('منو');
+  });
+});
+
+describe('numbers', () => {
+  it('a number is the product with that number in the menu (available ones only), any digits', () => {
+    expect(matchMessage('1', ALL)).toEqual({ kind: 'product', product: GEM });
+    expect(matchMessage('۲', ALL)).toEqual({ kind: 'product', product: GPT });
+    expect(matchMessage('٣', ALL)).toEqual({ kind: 'product', product: NOKW }); // OFF is not in the menu
+    expect(matchMessage('2️⃣', ALL)).toEqual({ kind: 'product', product: GPT });
+    expect(matchMessage('خرید ۲', ALL)).toEqual({ kind: 'buy', product: GPT });
+    expect(matchMessage('قیمت 1', ALL)).toEqual({ kind: 'product', product: GEM });
+    expect(matchMessage('4', ALL)).toBeNull();
+    expect(matchMessage('0', ALL)).toBeNull();
+    expect(matchMessage('خرید 9', ALL)).toBeNull();
+  });
+  it('the product reply asks for «خرید <number>» when it has one', () => {
+    const r = buildProductReply(GPT, menuNumberOf(ALL, GPT));
+    expect(r.text.endsWith('🛒 برای خرید بنویسید:  خرید 2')).toBe(true);
+    expect(menuNumberOf(ALL, OFF)).toBeUndefined();
   });
 });
 
@@ -159,19 +180,16 @@ describe('loadEitaaProducts', () => {
 
 describe('length cap and cutting', () => {
   const MANY = Array.from({ length: 200 }, (_, i) => P({ id: 100 + i, name: 'محصول شماره ' + i, eitaa_keyword: 'k' + i }));
-  it('200 products: the stock list stops with «…», the quick-reply section stays intact, the text stays under the cap', () => {
+  it('200 products: the list stops with «…», the footer stays intact, the text stays under the cap', () => {
     const m = buildMenu('سلام', MANY);
     expect(m.text.length).toBeLessThanOrEqual(3500);
-    expect(m.text).toContain('\n…\n\n⚡️ جواب سریع');
+    expect(m.text).toContain('\n…\n━━━━━━━━━━━━━━\n👈 فقط');
     expect(m.text.endsWith('یا سؤالتون رو بنویسید 🙂')).toBe(true);
-    const codes = m.entities.map((x) => slice(m.text, x));
-    expect(codes).toHaveLength(202);
-    expect(codes[0]).toBe('k0');
-    expect(codes.at(-3)).toBe('k199');
-    expect(codes.slice(-2)).toEqual(['قیمت', 'منو']);
+    const codes = m.entities.filter((x) => x.type === 'code').map((x) => slice(m.text, x));
+    expect(codes).toEqual(['1', 'منو', 'قیمت']);
     const p = buildPrices(MANY);
     expect(p.text.length).toBeLessThanOrEqual(3500);
-    expect(p.text).toContain('\n…\n\nمنو');
+    expect(p.text).toContain('\n…\n━━━━━━━━━━━━━━\n👈');
   });
   it('a short list has no «…»', () => {
     expect(buildMenu('سلام', ALL).text).not.toContain('…');

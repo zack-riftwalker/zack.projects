@@ -62,7 +62,7 @@ describe('Eitaa menu: owner controls', () => {
     const sent = e.calls.filter((c) => c.method === 'messages.sendMessage').map(decodeCall);
     expect(sent).toHaveLength(2);
     expect(sent.every((s) => s.peer._ === 'inputPeerSelf')).toBe(true);
-    expect(sent[0].message).toContain('📦 موجودی امروز:');
+    expect(sent[0].message).toContain('🛍 محصولات امروز');
     expect(sent[0].entities.some((x: any) => x._ === 'messageEntityCode')).toBe(true);
     expect(sent[0].flags & 8).toBe(8);
     expect(sent[1].message).toContain('📦 جمینای');
