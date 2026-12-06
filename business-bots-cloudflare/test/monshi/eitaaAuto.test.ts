@@ -161,6 +161,64 @@ describe('Eitaa auto-reply: matching', () => {
     expect(notifs(t)[0]).toContain('🛒 خرید از ایتا: GPT Plus');
   });
 
+  describe('a photo after «خرید» is the payment receipt', () => {
+    const photoMsg = (id: number) => ({
+      ...eMsg(id, peerUser(CUSTOMER), ''), flags: 512,
+      media: { _: 'messageMediaPhoto', flags: 1, photo: {
+        _: 'photo', flags: 0, id: '91', access_hash: '92', file_reference: [7, 7], date: 1, dc_id: 2,
+        sizes: [{ _: 'photoSize', type: 'm', w: 320, h: 240, size: 9000 }, { _: 'photoSize', type: 'y', w: 1280, h: 960, size: 90000 }, { _: 'photoSize', type: 'w', w: 2560, h: 1920, size: 2_000_000 }],
+      } },
+    });
+    const buyThenPhoto = async (opts: { buy?: boolean } = {}) => {
+      const { t, e } = await setup();
+      q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);
+      if (opts.buy !== false) {
+        incoming(e, [[1, 'خرید چت']]);
+        ack(e, 50);
+        await t.cron();
+        t.tg.reset();
+      }
+      const d = difference(++pts, [photoMsg(2)], [eUser(CUSTOMER, 'علی', 'ali_e')]);
+      e.respond('updates.getDifference', d);
+      return { t, e };
+    };
+    const getFiles = (e: E) => e.calls.filter((c) => c.method === 'upload.getFile').map(decodeCall);
+
+    it('the photo reaches the owner with the product and amount (largest size under 1 MB)', async () => {
+      const { t, e } = await buyThenPhoto();
+      e.respond('upload.getFile', { _: 'upload.file', type: { _: 'storage.fileJpeg' }, mtime: 1, bytes: [255, 216, 255, 1, 2, 3] });
+      await t.cron();
+      const [gf] = getFiles(e);
+      expect(gf.location.thumb_size).toBe('y');
+      const photos = t.tg.of('sendPhoto', OWNER.id);
+      expect(photos).toHaveLength(1);
+      expect(photos[0].payload.caption).toContain('🧾 رسید پرداخت · GPT Plus · ' + fa(800000) + ' تومان');
+      expect(photos[0].payload.caption).toContain('Reply');
+    });
+
+    it('download fails → the receipt notification still comes, as text', async () => {
+      const { t, e } = await buyThenPhoto(); // no getFile answer queued = network error
+      await t.cron();
+      expect(t.tg.of('sendPhoto', OWNER.id)).toHaveLength(0);
+      expect(notifs(t).at(-1)).toContain('🧾 رسید پرداخت · GPT Plus');
+    });
+
+    it('Telegram refuses the photo → the text notification goes instead', async () => {
+      const { t, e } = await buyThenPhoto();
+      e.respond('upload.getFile', { _: 'upload.file', type: { _: 'storage.fileJpeg' }, mtime: 1, bytes: [1, 2, 3] });
+      t.tg.fail('sendPhoto', () => true, 400, 'Bad Request: IMAGE_PROCESS_FAILED');
+      await t.cron();
+      expect(notifs(t).at(-1)).toContain('🧾 رسید پرداخت · GPT Plus');
+    });
+
+    it('a photo with no recent «خرید» is a normal message, nothing downloaded', async () => {
+      const { t, e } = await buyThenPhoto({ buy: false });
+      await t.cron();
+      expect(getFiles(e)).toHaveLength(0);
+      expect(notifs(t).at(-1)).toContain('پیام جدید');
+    });
+  });
+
   it('prices and menu on request', async () => {
     const { t, e } = await setup();
     q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);

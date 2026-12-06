@@ -6,7 +6,9 @@ import type { MonshiApp } from '../../apps';
 import { notifyAdmin } from '../handlers/business';
 import { notifyAll } from '../handlers/common';
 import * as rules from '../services/rules';
-import { autoReply, loadAutoState, type AutoState } from './auto';
+import { InputFile } from 'grammy';
+import { autoReply, loadAutoState, receiptProduct, type AutoState } from './auto';
+import { formatPrice } from '../../lib/time';
 import { toEitaaEntities } from './menu';
 import type { MessageEntity } from 'grammy/types';
 import { utcIsoNow } from '../../lib/time';
@@ -18,7 +20,8 @@ import { loadSession, SESSION_KEY, updateSession, type EitaaSession } from './se
  * then per staff account one send + one notify-link statement, plus creating its topic (2) when topics are on.
  */
 function perMessageBudget(app: MonshiApp, topics: boolean, auto: boolean): number {
-  return 5 + app.cfg.allNotifyIds.length * (topics ? 4 : 2) + (auto ? AUTO_REPLY_UNITS : 0);
+  // a receipt (auto only): reply_log lookup + photo download + a text resend per staff account if the photo won't send
+  return 5 + app.cfg.allNotifyIds.length * (topics ? 4 : 2) + (auto ? AUTO_REPLY_UNITS + 2 + app.cfg.allNotifyIds.length : 0);
 }
 
 /**
@@ -94,7 +97,7 @@ export async function pollEitaa(app: MonshiApp, reserve = CRON_RESERVE): Promise
       // Eitaa's own send time vs now: shows how much of a slow reply is Eitaa's delay and how much is ours
       if (m._ === 'message' && !m.pFlags?.out && m.date) console.log('📥 [Eitaa] message seen ' + Math.round(app.apps.now().getTime() / 1000 - m.date) + 's after it was sent');
       // not delivered to anyone: keep it for the next minute
-      if (!(await handleMessage(app, s.me.id, m, users, auto))) return void (await updateSession(app, s, { lastId: s.lastId }));
+      if (!(await handleMessage(app, s, m, users, auto))) return void (await updateSession(app, s, { lastId: s.lastId }));
       s.lastId = m.id;
     }
     await updateSession(app, s, { pts: next.pts, date: next.date, qts: next.qts, lastId: s.lastId });
@@ -114,7 +117,8 @@ export async function resetCursor(app: MonshiApp, s: EitaaSession): Promise<void
 }
 
 /** false = a customer message that reached no staff account (its row is removed so the next poll retries it). */
-async function handleMessage(app: MonshiApp, meId: string, m: any, users: Map<string, any>, auto: AutoState | null): Promise<boolean> {
+async function handleMessage(app: MonshiApp, s: EitaaSession, m: any, users: Map<string, any>, auto: AutoState | null): Promise<boolean> {
+  const meId = s.me.id;
   // private chats with real users only (no groups/channels, service messages or «saved messages»)
   if (m._ !== 'message' || m.peer_id?._ !== 'peerUser') return true;
   const userId = String(m.peer_id.user_id);
@@ -148,11 +152,38 @@ async function handleMessage(app: MonshiApp, meId: string, m: any, users: Map<st
   const name = [user?.first_name, user?.last_name].filter(Boolean).join(' ') || null;
   const { customer, isNew } = await app.db.upsertCustomer(chatId, null, user?.username ?? null, name);
   // never throws; a failed auto-reply must not hold back the notification
-  const reason = (await autoReply(app, auto, { chatId, text, type, isNew, customer })) ?? 'پیام جدید';
-  const delivered = await notifyAdmin(app, { id: Number(userId), first_name: name ?? undefined, username: user?.username }, chatId, type, text, reason, customer);
+  let reason = (await autoReply(app, auto, { chatId, text, type, isNew, customer })) ?? 'پیام جدید';
+  let photo: InputFile | undefined;
+  const paid = await receiptProduct(app, auto, chatId, type).catch(() => null);
+  if (paid) {
+    // like the store bot's receipt: the photo itself reaches the owner, with what it pays for
+    reason = '🧾 رسید پرداخت · ' + paid.name.replace(/^[‏‎]+/, '') + ' · ' + formatPrice(paid.price) + ' تومان';
+    if (type === 'photo') photo = await downloadPhoto(app, s, m).catch((err) => {
+      console.warn('⚠️ [Eitaa] receipt photo download failed:', err instanceof Error ? err.message : err);
+      return undefined;
+    });
+  }
+  const delivered = await notifyAdmin(app, { id: Number(userId), first_name: name ?? undefined, username: user?.username }, chatId, type, text, reason, customer, [], photo);
   if (delivered) return true;
   await app.db.deleteMessageRow(rowId);
   return false;
+}
+
+const MAX_PHOTO_BYTES = 1 << 20; // one upload.getFile call (its limit)
+
+/** The largest size of a message's photo that fits one getFile call; undefined = no usable size. Throws EitaaError. */
+async function downloadPhoto(app: MonshiApp, s: EitaaSession, m: any): Promise<InputFile | undefined> {
+  const p = m.media?.photo;
+  if (p?._ !== 'photo') return;
+  const bytesOf = (z: any): number => (z._ === 'photoSize' ? z.size : z._ === 'photoSizeProgressive' ? Math.max(0, ...z.sizes) : 0);
+  const size = (p.sizes ?? []).filter((z: any) => bytesOf(z) > 0 && bytesOf(z) <= MAX_PHOTO_BYTES).sort((a: any, b: any) => bytesOf(b) - bytesOf(a))[0];
+  if (!size) return;
+  const r = await call(app, s, 'upload.getFile', {
+    flags: 0, offset: 0, limit: MAX_PHOTO_BYTES,
+    location: { _: 'inputPhotoFileLocation', id: p.id, access_hash: p.access_hash, file_reference: p.file_reference, thumb_size: size.type },
+  });
+  if (r?._ !== 'upload.file' || !r.bytes?.length) throw new EitaaError('unexpected getFile reply: ' + r?._);
+  return new InputFile(new Uint8Array(r.bytes), 'receipt.jpg');
 }
 
 /** Text from the owner (reply bridge) to an Eitaa customer; returns the Eitaa message id. */

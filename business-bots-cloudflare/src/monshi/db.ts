@@ -206,6 +206,13 @@ export class MonshiDb {
     ).run();
   }
 
+  /** newest reply_key starting with `prefix` sent to this chat since `sinceIso`, or null */
+  async getRecentReplyKey(chatId: number, prefix: string, sinceIso: string): Promise<string | null> {
+    const row = await this.q('SELECT reply_key FROM reply_log WHERE chat_id = ? AND reply_key LIKE ? AND sent_at >= ? ORDER BY sent_at DESC LIMIT 1', chatId, prefix + '%', sinceIso)
+      .first<{ reply_key: string }>();
+    return row?.reply_key ?? null;
+  }
+
   async getAutoReplySentAt(chatId: number, replyKey: string): Promise<string | null> {
     const row = await this.q('SELECT sent_at FROM reply_log WHERE chat_id = ? AND reply_key = ?', chatId, replyKey).first<{ sent_at: string }>();
     return row ? row.sent_at : null;

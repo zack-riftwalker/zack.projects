@@ -1,3 +1,4 @@
+import type { InputFile } from 'grammy';
 import type { MonshiApp } from '../../apps';
 import { Markup } from '../../lib/markup';
 import { sendToStaff, type TopicCategory } from '../services/topics';
@@ -36,12 +37,18 @@ export async function onNotifyStart(ctx: MonshiCtx): Promise<void> {
  * recipient never breaks the rest. Returns where each message landed.
  */
 export async function notifyAll(
-  app: MonshiApp, text: string, replyMarkup?: { reply_markup: any }, category: TopicCategory = 'system',
+  app: MonshiApp, text: string, replyMarkup?: { reply_markup: any }, category: TopicCategory = 'system', photo?: InputFile,
 ): Promise<{ userId: number; messageId: number }[]> {
   const sent: { userId: number; messageId: number }[] = [];
   for (const userId of app.cfg.allNotifyIds) {
     try {
-      const msg = await sendToStaff(app, userId, category, text, replyMarkup ?? {});
+      // a photo that won't send (too big, bad caption) must not cost the notification: send the text alone
+      const msg = await (photo
+        ? sendToStaff(app, userId, category, text, replyMarkup ?? {}, photo).catch((err: any) => {
+          console.warn('⚠️ notification photo failed, sending text:', err?.message ?? err);
+          return sendToStaff(app, userId, category, text, replyMarkup ?? {});
+        })
+        : sendToStaff(app, userId, category, text, replyMarkup ?? {}));
       if (msg) sent.push({ userId, messageId: msg.message_id });
     } catch (err: any) {
       console.error('Failed to send notification to user ' + userId, err?.message ?? err);

@@ -1,3 +1,4 @@
+import type { InputFile } from 'grammy';
 import type { Message } from 'grammy/types';
 import type { MonshiApp } from '../../apps';
 
@@ -36,19 +37,22 @@ const isTopicGone = (err: any) => /thread not found|TOPIC_DELETED|TOPIC_CLOSED|t
 
 /** Sends to a staff member, into the category's topic when topics are on. Never loses a message to a topic problem. */
 export async function sendToStaff(
-  app: MonshiApp, userId: number, cat: TopicCategory, text: string, extra: Record<string, any> = {},
-): Promise<Message.TextMessage | null> {
-  if ((await app.ctx.getSetting('topics_enabled')) !== '1') return app.api.sendMessage(userId, text, extra);
+  app: MonshiApp, userId: number, cat: TopicCategory, text: string, extra: Record<string, any> = {}, photo?: InputFile,
+): Promise<Message | null> {
+  // with a photo the text is its caption
+  const send = (o: Record<string, any>): Promise<Message> =>
+    photo ? app.api.sendPhoto(userId, photo, { ...o, caption: text }) : app.api.sendMessage(userId, text, o);
+  if ((await app.ctx.getSetting('topics_enabled')) !== '1') return send(extra);
 
   let thread = await ensureTopic(app, userId, cat);
-  if (thread === null) return app.api.sendMessage(userId, text, extra);
+  if (thread === null) return send(extra);
   try {
-    return await app.api.sendMessage(userId, text, { ...extra, message_thread_id: thread });
+    return await send({ ...extra, message_thread_id: thread });
   } catch (err: any) {
     if (!isTopicGone(err)) throw err;
   }
   // the topic was deleted/closed by the owner: forget it, make a new one once, resend
   await app.ctx.deleteState(stateKey(userId, cat));
   thread = await ensureTopic(app, userId, cat);
-  return app.api.sendMessage(userId, text, thread === null ? extra : { ...extra, message_thread_id: thread });
+  return send(thread === null ? extra : { ...extra, message_thread_id: thread });
 }

@@ -1,4 +1,5 @@
 /** Core of the bot: the Business connection and every customer message pipeline. */
+import type { InputFile } from 'grammy';
 import type { MonshiApp } from '../../apps';
 import { Markup } from '../../lib/markup';
 import { normalizeText } from '../normalize';
@@ -75,6 +76,7 @@ export async function notifyAdmin(
   chatId: number, messageType: string, text: string | null | undefined, reason: string,
   customer?: { first_seen_at: string | null } | null,
   suggestedFaqs: { id: number; question: string }[] = [],
+  photo?: InputFile,
 ): Promise<number> {
   const eitaa = isEitaaChat(chatId);
   const name = (eitaa ? '📗 ایتا · ' : '') + (sender?.first_name || 'ناشناس');
@@ -94,7 +96,7 @@ export async function notifyAdmin(
     // Eitaa has no auto-replies to pause
     ...(eitaa ? [] : [[Markup.button.callback('💤 توقف ۴ساعته ربات برای این چت', `pause_chat:${chatId}`)]]),
   ]);
-  const sent = await notifyAll(app, notif, markup, 'handoff');
+  const sent = await notifyAll(app, notif, markup, 'handoff', photo);
   // remember which customer each notification is about, so a Reply to it can be forwarded
   try {
     await app.db.saveNotifyLinks(sent.map((s) => ({ recipientChatId: s.userId, messageId: s.messageId, customerChatId: chatId })));

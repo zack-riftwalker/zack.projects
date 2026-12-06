@@ -27,6 +27,16 @@ export async function loadAutoState(app: MonshiApp): Promise<AutoState | null> {
 }
 
 const ASKED_AGAIN_HOURS = 3 / 60;
+const RECEIPT_WINDOW_MS = 24 * HOUR_MS;
+
+/** A photo or file within 24 h of a «خرید X» reply is the payment receipt: the product it pays for, else null. */
+export async function receiptProduct(app: MonshiApp, state: AutoState | null, chatId: number, type: string): Promise<EitaaProduct | null> {
+  if (!state || (type !== 'photo' && type !== 'document')) return null;
+  const since = utcIsoNow(new Date(app.apps.now().getTime() - RECEIPT_WINDOW_MS));
+  const key = await app.db.getRecentReplyKey(chatId, 'eitaa_buy_', since);
+  const id = key ? Number(key.slice('eitaa_buy_'.length)) : NaN;
+  return state.products.find((p) => p.id === id) ?? null;
+}
 
 interface Planned { key: string; label: string; built: Built; cooldownHours?: number }
 
