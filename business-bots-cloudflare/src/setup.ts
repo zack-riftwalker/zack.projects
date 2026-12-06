@@ -36,10 +36,14 @@ async function setupOne(
   }
 }
 
-/** GET /setup?key=<WEBHOOK_SECRET> — registers both webhooks and reports config problems. */
+/**
+ * GET /setup with header `x-setup-key: <WEBHOOK_SECRET>` — registers both webhooks and reports config problems.
+ * The key is never read from the URL: request URLs end up in the Worker logs, and this secret also guards the webhooks
+ * and the stored Eitaa login.
+ */
 export async function handleSetup(req: Request, env: Env, deps: Deps = {}): Promise<Response> {
   const url = new URL(req.url);
-  if (!env.WEBHOOK_SECRET || url.searchParams.get('key') !== env.WEBHOOK_SECRET) {
+  if (!env.WEBHOOK_SECRET || req.headers.get('x-setup-key') !== env.WEBHOOK_SECRET) {
     return new Response('unauthorized', { status: 401 });
   }
   clearBotInfoCache();

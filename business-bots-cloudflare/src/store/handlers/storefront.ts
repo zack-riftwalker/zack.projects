@@ -594,6 +594,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
       productName: product.name,
       price: usePending ? pending.price : product.price,
       discountCodeId: usePending ? pending.discountCodeId : null,
+      basePrice: product.price,
       createdAt: ctx.app.apps.now().getTime(),
     };
     ctx.session.pendingPurchase = null;
@@ -721,6 +722,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
       order: { productName, price },
       duplicateOf,
       history,
+      priceNow: pending.basePrice != null && pending.basePrice !== product.price ? product.price : null,
     });
     const delivery = await deliverReceiptToAdmins({
       api: ctx.api,
@@ -885,6 +887,18 @@ async function onReupload(ctx: StoreContext) {
   }
   if (product.is_available === 0) {
     await ctx.answerCallbackQuery('⛔️ این محصول فعلاً ناموجود است.');
+    return;
+  }
+  // one new receipt per rejected order: a second press must not open another pending order
+  if (await ctx.app.db.hasLaterOrder(order.customer_telegram_id, product.id, order.id)) {
+    await ctx.answerCallbackQuery({ text: 'ℹ️ رسید جدید این سفارش قبلاً ارسال شده است.', show_alert: true });
+    return;
+  }
+  // a sale that ended (or a code that is gone) since the order: never lock in the old price
+  const code = order.discount_code_id ? await ctx.app.db.getDiscountCodeById(order.discount_code_id) : undefined;
+  if ((code ? priceWithCode(product, code) : product.price) !== order.price) {
+    await ctx.answerCallbackQuery();
+    await showProduct(ctx, product, '⚠️ قیمت این محصول از زمان سفارش قبلی تغییر کرده است؛ لطفاً دوباره خرید کنید.\n\n');
     return;
   }
   ctx.session.awaitingReceiptFor = {

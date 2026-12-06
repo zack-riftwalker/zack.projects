@@ -50,13 +50,15 @@ describe('routing & auth', () => {
 describe('/setup', () => {
   it('wrong key → 401', async () => {
     const t = makeTestEnv();
-    expect((await t.worker.fetch(req('/setup?key=nope'), t.env, ctx)).status).toBe(401);
+    expect((await t.worker.fetch(req('/setup', { headers: { 'x-setup-key': 'nope' } }), t.env, ctx)).status).toBe(401);
     expect((await t.worker.fetch(req('/setup'), t.env, ctx)).status).toBe(401);
+    // the key in the URL (logged by Cloudflare) is no longer accepted
+    expect((await t.worker.fetch(req('/setup?key=' + SECRET), t.env, ctx)).status).toBe(401);
   });
 
   it('registers both webhooks with secret, allowed_updates and max_connections, and reports', async () => {
     const t = makeTestEnv({ gemini: true });
-    const res = await t.worker.fetch(req('/setup?key=' + SECRET), t.env, ctx);
+    const res = await t.worker.fetch(req('/setup', { headers: { 'x-setup-key': SECRET } }), t.env, ctx);
     expect(res.status).toBe(200);
     const report: any = await res.json();
     const hooks = t.tg.of('setWebhook');
@@ -72,7 +74,7 @@ describe('/setup', () => {
 
   it('reports config problems for missing admin ids / tokens', async () => {
     const t = makeTestEnv({ adminIds: '', store: true, monshi: false });
-    const report: any = await (await t.worker.fetch(req('/setup?key=' + SECRET), t.env, ctx)).json();
+    const report: any = await (await t.worker.fetch(req('/setup', { headers: { 'x-setup-key': SECRET } }), t.env, ctx)).json();
     expect(report.store.enabled).toBe(false);
     expect(report.store.problems).toContain('STORE_ADMIN_IDS is empty or invalid');
     expect(report.monshi.problems).toContain('MONSHI_BOT_TOKEN is not set');

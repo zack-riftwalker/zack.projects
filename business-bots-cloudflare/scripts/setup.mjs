@@ -168,17 +168,17 @@ async function main() {
   say('✅ ثبت شد.');
 
   step(8, 'وصل کردن webhook تلگرام');
-  if (DRY) say(`   [dry-run] GET ${url}/setup?key=…`);
+  if (DRY) say(`   [dry-run] GET ${url}/setup  (header x-setup-key)`);
   else {
     let report;
     for (let i = 0; i < 5 && !report; i++) {
       try {
-        const res = await fetch(`${url}/setup?key=${webhookSecret}`);
+        const res = await fetch(`${url}/setup`, { headers: { 'x-setup-key': webhookSecret } });
         if (res.ok) report = await res.json();
       } catch { /* the new Worker may need a few seconds */ }
       if (!report) await new Promise((r) => setTimeout(r, 4000));
     }
-    if (!report) say(`⚠️ نتوانستم /setup را صدا بزنم. این آدرس را در مرورگر باز کنید:\n   ${url}/setup?key=${webhookSecret}`);
+    if (!report) say(`⚠️ نتوانستم /setup را صدا بزنم. بعداً این دستور را اجرا کنید:\n   curl -H 'x-setup-key: <WEBHOOK_SECRET>' ${url}/setup`);
     else {
       for (const [name, r] of Object.entries(report)) {
         say(`${r.ok ? '✅' : '❌'} ${name}: ${r.username ? '@' + r.username : r.error || ''} ${r.problems?.length ? '— ' + r.problems.join('; ') : ''}`);

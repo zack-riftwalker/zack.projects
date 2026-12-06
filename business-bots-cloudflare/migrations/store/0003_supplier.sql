@@ -3,6 +3,11 @@
 -- ============================================================
 PRAGMA defer_foreign_keys = on;
 
+-- Re-run guard: run by hand a second time, this file would rebuild `orders` from the old columns only and silently drop
+-- every column added since. This ALTER fails at once on an already-migrated database, before anything is touched.
+-- (`wrangler d1 migrations apply` never re-runs a file; this is for a manual `d1 execute --file`.)
+ALTER TABLE customers ADD COLUMN username TEXT;                         -- without '@'
+
 -- AUTOINCREMENT remembers the highest id ever handed out; DROP TABLE forgets it. Keep it in a scratch table
 -- so an id of a deleted (rolled-back) order is never reused after the rebuild.
 CREATE TABLE _orders_seq AS SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'orders'), 0) AS seq;
@@ -76,7 +81,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_needs_action    ON orders(needs_action_at)
 CREATE INDEX IF NOT EXISTS idx_orders_status_cancelled ON orders(status, cancelled_at);
 
 -- ---- customers / products / codes / claims ----
-ALTER TABLE customers ADD COLUMN username TEXT;                         -- without '@'
+-- (customers.username is added at the top of this file: the re-run guard)
 CREATE INDEX IF NOT EXISTS idx_customers_username ON customers(username);
 
 CREATE TABLE IF NOT EXISTS product_groups (

@@ -2,13 +2,15 @@ import type { Api } from 'grammy';
 import { Markup } from '../../lib/markup';
 import { formatPrice } from '../utils';
 
-export function buildReceiptCaption({ customer, order, duplicateOf, history }: {
+export function buildReceiptCaption({ customer, order, duplicateOf, history, priceNow }: {
   customer: { id: number; firstName?: string; username?: string | null };
   order: { productName: string; price: number };
   /** an earlier order that used the very same receipt file */
   duplicateOf?: { id: number; status: string; customerId: number } | null;
   /** the customer's confirmed-purchase count so far (null = unknown, no line) */
   history?: number | null;
+  /** the product's price today, when it differs from the one the customer agreed to (a sale started or ended since) */
+  priceNow?: number | null;
 }): string {
   const username = customer.username ? ' (@' + customer.username + ')' : '';
   const lines = [
@@ -21,6 +23,9 @@ export function buildReceiptCaption({ customer, order, duplicateOf, history }: {
   ];
   if (history !== undefined && history !== null) {
     lines.push(history > 0 ? '🧾 سابقه: ' + history + ' خرید تأییدشده' : '🆕 اولین خرید این مشتری');
+  }
+  if (priceNow != null) {
+    lines.push('⚠️ قیمت فعلی محصول ' + formatPrice(priceNow) + ' تومان است؛ مشتری با قیمت زمان «موافقم» پرداخت کرده.');
   }
   if (duplicateOf) {
     lines.push('', '⚠️ هشدار: همین فایل رسید قبلاً برای سفارش #' + duplicateOf.id +

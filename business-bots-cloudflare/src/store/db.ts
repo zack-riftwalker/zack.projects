@@ -660,6 +660,14 @@ export class StoreDb {
     }
   }
 
+  /** a newer pending or accepted order of this customer for this product (a rejected one's re-upload was already sent) */
+  async hasLaterOrder(customerId: number, productId: number, afterOrderId: number): Promise<boolean> {
+    return !!(await this.q(
+      "SELECT 1 FROM orders WHERE customer_telegram_id = ? AND customer_product_id = ? AND id > ? AND status IN ('pending', 'confirmed', 'delivered') LIMIT 1",
+      customerId, productId, afterOrderId,
+    ).first());
+  }
+
   async getDiscountCodeById(id: number): Promise<DiscountCode | undefined> {
     try {
       return ((await this.q('SELECT * FROM discount_codes WHERE id = ?', id).first()) as DiscountCode | null) ?? undefined;

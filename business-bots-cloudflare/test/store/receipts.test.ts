@@ -140,6 +140,29 @@ describe('re-upload after a rejection', () => {
     ]);
   });
 
+  it('a second press does not open another order', async () => {
+    const t = makeTestEnv({ monshi: false });
+    const pid = seedProduct(t, { price: 500000 });
+    await rejected(t, pid);
+    await t.send('store', callbackUpdate(CUSTOMER, 'reupload_1'));
+    await t.send('store', photoUpdate(CUSTOMER, 'second'));
+    await t.send('store', callbackUpdate(CUSTOMER, 'reupload_1'));
+    expect(t.tg.of('answerCallbackQuery').at(-1)!.payload.text).toContain('قبلاً ارسال شده');
+    await t.send('store', photoUpdate(CUSTOMER, 'third'));
+    expect(q(t.storeDb, 'SELECT status FROM orders ORDER BY id').map((r) => r.status)).toEqual(['rejected', 'pending']);
+  });
+
+  it('the price changed since the order (a sale ended) → back to the product, no order at the old price', async () => {
+    const t = makeTestEnv({ monshi: false });
+    const pid = seedProduct(t, { price: 100000 });
+    await rejected(t, pid);
+    q(t.storeDb, 'UPDATE customer_products SET price = 150000 WHERE id = ?', pid);
+    await t.send('store', callbackUpdate(CUSTOMER, 'reupload_1'));
+    expect(t.tg.texts(CUSTOMER.id).at(-1)).toContain('قیمت این محصول از زمان سفارش قبلی تغییر کرده');
+    await t.send('store', photoUpdate(CUSTOMER, 'second'));
+    expect(q(t.storeDb, 'SELECT COUNT(*) AS n FROM orders')[0].n).toBe(1);
+  });
+
   it('refused for someone else, for a pending order, and for an unavailable product', async () => {
     const t = makeTestEnv({ monshi: false });
     const pid = seedProduct(t);
@@ -155,6 +178,21 @@ describe('re-upload after a rejection', () => {
     q(t.storeDb, "UPDATE orders SET status = 'pending'");
     await t.send('store', callbackUpdate(CUSTOMER, 'reupload_1'));
     expect(t.tg.of('answerCallbackQuery').at(-1)!.payload.text).toContain('سفارش یافت نشد');
+  });
+});
+
+describe('price changed between «موافقم» and the receipt', () => {
+  it('the admin sees the current price on the receipt; the order keeps the agreed one', async () => {
+    const t = makeTestEnv({ monshi: false });
+    const pid = seedProduct(t, { price: 100000 });
+    await t.send('store', textUpdate(CUSTOMER, '/start'));
+    await t.send('store', callbackUpdate(CUSTOMER, 'cust_prod_' + pid));
+    await t.send('store', callbackUpdate(CUSTOMER, 'cust_agree_' + pid));
+    q(t.storeDb, 'UPDATE customer_products SET price = 150000 WHERE id = ?', pid); // the sale ended
+    await t.send('store', photoUpdate(CUSTOMER, 'r'));
+    expect(one(t.storeDb, 'SELECT price FROM orders').price).toBe(100000);
+    const caps = t.tg.calls.map((c) => String(c.payload?.caption ?? c.payload?.text ?? '')).filter((x) => x.includes('🧾 رسید پرداخت جدید'));
+    expect(caps.at(-1)).toContain('⚠️ قیمت فعلی محصول ' + (150000).toLocaleString('fa-IR') + ' تومان است');
   });
 });
 
