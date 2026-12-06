@@ -56,6 +56,21 @@ describe('showScreen', () => {
     expect(h.t.tg.of('editMessageText')).toHaveLength(0);
     expect(h.t.tg.of('sendMessage')).toHaveLength(1);
     expect(h.session.screenMsgId).toBe(h.t.tg.of('sendMessage')[0].result.message_id);
+    // the old screen goes (never two menus at once); the pressed announcement stays
+    expect(h.t.tg.of('deleteMessage').map((c) => c.payload.message_id)).toEqual([55]);
+  });
+
+  it('end to end: a button on an old message → one screen at the bottom, the previous one deleted', async () => {
+    const t = makeTestEnv({ monshi: false });
+    await t.send('store', textUpdate(C, '/start'));
+    const first = t.tg.of('sendMessage', C.id).at(-1)!.result.message_id;
+    await t.send('store', textUpdate(C, '/products')); // a second screen, sent new
+    const second = t.tg.of('sendMessage', C.id).at(-1)!.result.message_id;
+    expect(t.tg.of('deleteMessage', C.id).map((c) => c.payload.message_id)).toEqual([first]);
+    t.tg.reset();
+    await t.send('store', callbackUpdate(C, 'ui_menu_home', { message_id: first - 3 })); // some older message
+    expect(t.tg.of('deleteMessage', C.id).map((c) => c.payload.message_id)).toEqual([second]);
+    expect(t.tg.of('sendMessage', C.id)).toHaveLength(1);
   });
 
   it('sends when there is no callback, or no screen yet', async () => {

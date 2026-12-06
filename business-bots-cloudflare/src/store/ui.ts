@@ -37,8 +37,15 @@ async function sendNew(ctx: StoreContext, text: string, extra: ScreenExtra): Pro
     }
   }
   sent ??= await ctx.reply(text, textExtra(extra) as any);
+  const prev = ctx.session.screenMsgId;
   ctx.session.screenMsgId = sent.message_id;
   ctx.session.screenAt = ctx.app.apps.now().getTime();
+  // one live screen per chat: the previous one goes, so two menus never stand at once (one older than 48 h stays: Telegram refuses)
+  if (prev != null && prev !== sent.message_id) {
+    await ctx.api.deleteMessage(sent.chat.id, prev).catch((err) => {
+      if (err instanceof BudgetExceededError) throw err;
+    });
+  }
 }
 
 /**
@@ -67,10 +74,7 @@ export async function showScreen(ctx: StoreContext, text: string, extra: ScreenE
   }
   const buried = (ctx.session.lastInMsgId ?? 0) > msg.message_id || ctx.app.apps.now().getTime() - (ctx.session.screenAt ?? 0) > SCREEN_STALE_MS;
   if (buried) {
-    // something was sent below it: the screen comes down to the bottom instead of changing out of sight
-    await ctx.api.deleteMessage(msg.chat.id, msg.message_id).catch((err) => {
-      if (err instanceof BudgetExceededError) throw err;
-    });
+    // something was sent below it: the screen comes down to the bottom (sendNew removes the old one)
     await sendNew(ctx, text, extra);
     return;
   }
@@ -78,10 +82,7 @@ export async function showScreen(ctx: StoreContext, text: string, extra: ScreenE
   const wantsPhoto = !!extra.photo;
   try {
     if (wasPhoto !== wantsPhoto) {
-      // photo ↔ text cannot be edited into each other: replace the message
-      await ctx.api.deleteMessage(msg.chat.id, msg.message_id).catch((err) => {
-        if (err instanceof BudgetExceededError) throw err;
-      });
+      // photo ↔ text cannot be edited into each other: replace the message (sendNew removes the old one)
       await sendNew(ctx, text, extra);
       return;
     }
