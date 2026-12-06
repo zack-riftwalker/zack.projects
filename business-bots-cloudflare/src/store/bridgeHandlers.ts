@@ -4,6 +4,7 @@ import { Markup } from '../lib/markup';
 import { escapeMarkdown } from './utils';
 import { isAdminId } from './config';
 import type { StoreContext } from './types';
+import { afterPayProduct, sendAfterPay } from './afterPay';
 
 // Customer-facing texts. The preparing text mirrors the one monshi sends from
 // the support account — used here only as the fallback when monshi could not
@@ -78,8 +79,10 @@ export async function onOrderPaidFailed(app: StoreApp, event: { order_id: unknow
 
   try {
     await app.api.sendMessage(order.customer_telegram_id, PREPARING_TEXT);
+    const p = await afterPayProduct(app.apps, orderId);
+    if (p) await sendAfterPay(app.api, order.customer_telegram_id, p, p.after_pay_file_id ?? null);
   } catch (err: any) {
-    console.error('❌ [Bridge] Fallback preparing message failed for order #' + orderId + ':', err.message);
+    console.error('❌ [Bridge] Fallback preparing/after-payment message failed for order #' + orderId + ':', err.message);
   }
 
   const adminMsg =

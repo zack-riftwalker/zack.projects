@@ -9,6 +9,7 @@ import { parseJalaliDateTime, tehranDateTime } from '../../lib/time';
 import { recomputeOption } from '../suppliers/recompute';
 import type { StoreContext } from '../types';
 import { keywordShapeError, normalizeKeyword } from '../../lib/keyword';
+import { sendAfterPay } from '../afterPay';
 
 const CANCEL_BTN = Markup.button.callback('❌ انصراف', 'cprod_edit_cancel');
 
@@ -18,6 +19,8 @@ const FIELD_PROMPTS: Record<string, string> = {
   compare: '🏷 قیمت قبل از تخفیف را به تومان وارد کنید (یا بنویسید «حذف» تا برداشته شود):',
   eitaa: '🔑 کلمه‌ای که مشتری در ایتا می‌فرستد تا شرایط و قیمت این محصول را بگیرد (مثلاً: جمینای).\nبرای حذف بنویسید: حذف',
   photo: '🖼 عکس محصول را بفرستید (یا «حذف»).',
+  afterpay: '📨 پیامی که بعد از تأیید رسید (از حساب پشتیبانی) برای مشتری می‌رود را بفرستید.\n\n'
+    + '• فقط متن، یا\n• یک عکس یا فایل PDF راهنما همراه با متن در کپشن (حداکثر ۱۰۲۴ کاراکتر)\n\nبرای حذف بنویسید: حذف',
   terms: '📜 متن جدید شرایط و قوانین را وارد کنید:',
   duration: '⏱ مدت اشتراک را به روز وارد کنید (مثال: 30):',
   warranty: '🛡 مدت گارانتی را به روز وارد کنید (مثال: 7):',
@@ -60,6 +63,7 @@ export function productCardText(p: CustomerProduct, sched?: PriceSchedule | null
     (p.group_id != null ? '🏷 عنوان گزینه: ' + (p.option_label ?? '') + '\n' : '') +
     '⏰ قیمت زمان‌دار: ' + scheduleSummary(sched) + '\n' +
     '🔑 کلمه‌ی ایتا: ' + (p.eitaa_keyword ?? '—') + '\n' +
+    '📨 پیام بعد از پرداخت: ' + (p.after_pay_file_type === 'photo' ? 'دارد + عکس' : p.after_pay_file_type === 'document' ? 'دارد + فایل' : p.after_pay_text ? 'دارد' : '—') + '\n' +
     (sched?.status === 'active' ? '⚠️ جشنواره‌ی این محصول فعال است؛ با تغییر دستی قیمت، برگشت خودکار انجام نمی‌شود.\n' : '') +
     '\nکدام مورد را می‌خواهید تغییر دهید؟'
   );
@@ -73,7 +77,7 @@ function cardKb(p: CustomerProduct, extra: ReturnType<typeof Markup.button.callb
       : [Markup.button.callback('✏️ نام', 'cprod_edit_f_name'), Markup.button.callback('💰 قیمت', 'cprod_edit_f_price')],
     [Markup.button.callback('🏷 قیمت قبل از تخفیف', 'cprod_edit_f_compare')],
     [Markup.button.callback('⏰ قیمت زمان‌دار', 'cprod_edit_f_sale')],
-    [Markup.button.callback('🔑 کلمه‌ی ایتا', 'cprod_edit_f_eitaa')],
+    [Markup.button.callback('🔑 کلمه‌ی ایتا', 'cprod_edit_f_eitaa'), Markup.button.callback('📨 پیام بعد از پرداخت', 'cprod_edit_f_afterpay')],
     [Markup.button.callback('📜 شرایط', 'cprod_edit_f_terms'), Markup.button.callback('🖼 عکس محصول', 'cprod_edit_f_photo')],
     [Markup.button.callback('⏱ مدت اشتراک', 'cprod_edit_f_duration'), Markup.button.callback('🛡 گارانتی', 'cprod_edit_f_warranty')],
     [Markup.button.callback(p.is_available === 0 ? '✅ موجود کن' : '⛔️ ناموجود کن', 'cprod_edit_toggle_stock')],
@@ -401,7 +405,7 @@ export const customerProductsEditWizard = new WizardScene<StoreContext>(
         return;
       }
 
-      const fieldMatch = data.match(/^cprod_edit_f_(name|price|compare|eitaa|photo|terms|duration|warranty|label|grpname|grpsort|sort)$/);
+      const fieldMatch = data.match(/^cprod_edit_f_(name|price|compare|eitaa|photo|afterpay|terms|duration|warranty|label|grpname|grpsort|sort)$/);
       if (fieldMatch) {
         edit.field = fieldMatch[1];
         edit.termsAll = false;
@@ -537,6 +541,31 @@ export const customerProductsEditWizard = new WizardScene<StoreContext>(
       }
       const fileId = photos?.length ? photos[photos.length - 1].file_id : null; // the largest size
       if (!(await applyPatch(ctx, { photoFileId: fileId }))) return productGone(ctx);
+      edit.field = null;
+      await showCard(ctx, (await loadProduct(ctx))!, { prefix: '✅ ذخیره شد.' });
+      return;
+    }
+    // ── after-payment message: text, or a photo/PDF with a caption; «حذف» clears it ──
+    if (edit.field === 'afterpay') {
+      const m = ctx.message;
+      const photo = m?.photo?.at(-1);
+      const doc = m?.document;
+      const body = m?.text ?? m?.caption ?? null;
+      if (m?.text?.trim() === 'حذف') {
+        if (!(await applyPatch(ctx, { afterPay: null }))) return productGone(ctx);
+      } else if (photo || doc || body) {
+        const afterPay = {
+          text: body, entities: (m?.entities ?? m?.caption_entities ?? null) as any[] | null,
+          fileId: photo?.file_id ?? doc?.file_id ?? null, fileType: photo ? 'photo' as const : doc ? 'document' as const : null,
+        };
+        if (!(await applyPatch(ctx, { afterPay }))) return productGone(ctx);
+        const saved = (await loadProduct(ctx))!;
+        await ctx.reply('👇 پیش‌نمایش پیامی که مشتری می‌گیرد:');
+        await sendAfterPay(ctx.api, ctx.chat!.id, saved, saved.after_pay_file_id ?? null);
+      } else {
+        await ctx.reply(FIELD_PROMPTS.afterpay);
+        return;
+      }
       edit.field = null;
       await showCard(ctx, (await loadProduct(ctx))!, { prefix: '✅ ذخیره شد.' });
       return;

@@ -167,3 +167,12 @@ con.commit()
     });
   },
 );
+
+describe('store migration 0009 (after-payment message)', () => {
+  it('adds four nullable after_pay columns to customer_products', () => {
+    const f = new FakeD1().migrate('store');
+    f.sqlite.prepare("INSERT INTO customer_products (name, price) VALUES ('p', 1)").run();
+    expect(f.sqlite.prepare('SELECT after_pay_text, after_pay_entities, after_pay_file_id, after_pay_file_type FROM customer_products').get())
+      .toEqual({ after_pay_text: null, after_pay_entities: null, after_pay_file_id: null, after_pay_file_type: null });
+  });
+});

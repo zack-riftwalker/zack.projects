@@ -41,6 +41,8 @@ export function makeFakeTelegram() {
       }
       case 'copyMessage':
         return { message_id: ++mid };
+      case 'getFile':
+        return { file_id: payload?.file_id, file_unique_id: 'u', file_path: 'documents/' + payload?.file_id + '.pdf' };
       case 'createForumTopic':
         return { message_thread_id: ++mid, name: payload?.name, icon_color: payload?.icon_color ?? 0x6FB9F0 };
       case 'sendPhoto':

@@ -2,6 +2,7 @@ import type { Apps } from './apps';
 import { handleOrderPaid, type OrderPaidEvent } from './monshi/handlers/bridge';
 import { getCustomerSummary, type CustomerSummary } from './store/customerSummary';
 import { onOrderCancelledInMonshi, onOrderDelivered, onOrderPaidFailed } from './store/bridgeHandlers';
+import { afterPayProduct, sendAfterPay, storeFileForUpload } from './store/afterPay';
 
 export type { OrderPaidEvent };
 
@@ -25,6 +26,20 @@ export async function storeOrderPaid(apps: Apps, event: OrderPaidEvent): Promise
   }
   if (!result.ok && apps.store) {
     await onOrderPaidFailed(apps.store, { order_id: event.order_id, reason: result.reason });
+  } else if (result.ok && result.sent) {
+    await sendAfterPayFromSupport(apps, event.order_id, result.sent);
+  }
+}
+
+/** The product's after-payment message, from the support account right after «preparing» (the customer replies there). */
+async function sendAfterPayFromSupport(apps: Apps, storeOrderId: number, to: { chatId: number; bcid: string }): Promise<void> {
+  try {
+    const p = await afterPayProduct(apps, storeOrderId);
+    if (!p) return;
+    const file = p.after_pay_file_id ? await storeFileForUpload(apps, p.after_pay_file_id, p.after_pay_file_type ?? 'document') : null;
+    await sendAfterPay(apps.monshi!.api, to.chatId, p, file, { business_connection_id: to.bcid });
+  } catch (err: any) {
+    console.error('❌ [Bridge] After-payment message failed for order #' + storeOrderId + ':', err?.message ?? err);
   }
 }
 

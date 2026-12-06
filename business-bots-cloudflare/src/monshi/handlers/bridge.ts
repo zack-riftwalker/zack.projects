@@ -27,7 +27,8 @@ export const COMPLETION_TEXT =
 const deliveryKeyboard = (orderId: number) =>
   Markup.inlineKeyboard([[Markup.button.callback('✅ تحویل شد', `orddlv:${orderId}`)]]);
 
-export type OrderPaidResult = { ok: true } | { ok: false; reason: string };
+/** `sent`: the «preparing» message just went out from the support account (not a duplicate) — follow-ups go to the same chat. */
+export type OrderPaidResult = { ok: true; sent?: { chatId: number; bcid: string } } | { ok: false; reason: string };
 
 export interface OrderPaidEvent { order_id: number; customer_id: number; product?: string }
 
@@ -71,7 +72,7 @@ export async function handleOrderPaid(app: MonshiApp, event: OrderPaidEvent): Pr
 
   await orders.sendOrUpdateChecklist(app, order);
   console.log(`Store order ${storeOrderId} registered as monshi order ${orderId} (provisioning)`);
-  return { ok: true };
+  return { ok: true, sent: { chatId: customer.chat_id, bcid } };
 }
 
 /**
