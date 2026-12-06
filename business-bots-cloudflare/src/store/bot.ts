@@ -9,7 +9,7 @@ import { announceWizard } from './handlers/announceWizard';
 import { customerProductsWizard, customerProductsDeactivateWizard } from './handlers/customerProducts';
 import { customerProductsEditWizard } from './handlers/customerProductsEdit';
 import { registerStorefrontHandler } from './handlers/storefront';
-import { ensureUiV2, showMainMenu } from './ui';
+import { ensureUiV2, noteIncoming, showMainMenu } from './ui';
 import { registerSalesReportHandler } from './handlers/salesReport';
 import {
   discountCodeAddWizard, discountCodeEditWizard, discountCodeRenewWizard, discountCodeStartWizard, registerDiscountCodeHandler,
@@ -46,6 +46,11 @@ export function logBotError(err: BotError<any>): void {
   console.error('❌ [Bot] Unhandled error for update type "' + updateType + '":', (e as Error)?.message ?? e);
 }
 
+export const STORE_COMMANDS = [
+  { command: 'start', description: '🏠 منوی اصلی' },
+  { command: 'products', description: '🛍 محصولات' },
+];
+
 export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<StoreContext> {
   const bot = new Bot<StoreContext>(app.cfg.token, { botInfo });
   // Use the shared, budget-counted Api (also what tests inject).
@@ -76,6 +81,11 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
     await next();
   });
 
+  bot.use(async (ctx, next) => {
+    noteIncoming(ctx);
+    await next();
+  });
+
   // supplier prompts take their typed answer before any wizard can (SUPPLIER_PLAN.md §9.1)
   bot.use(supplierTextMiddleware(isAdmin));
 
@@ -88,7 +98,7 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
     // receipt decisions / manual delivery must work even while the admin is half-way through a wizard
     bypass: (ctx) => STAGE_BYPASS_RE.test(ctx.callbackQuery?.data ?? ''),
     // /start, /panel and the panel buttons leave the wizard instead of becoming its input (e.g. a product named "/start")
-    exit: (ctx) => /^\/(start|panel)(@\w+)?(\s|$)/.test(ctx.message?.text ?? '') || ADMIN_PANEL_LABELS.includes(ctx.message?.text ?? ''),
+    exit: (ctx) => /^\/(start|panel|products)(@\w+)?(\s|$)/.test(ctx.message?.text ?? '') || ADMIN_PANEL_LABELS.includes(ctx.message?.text ?? ''),
   });
   bot.use(stage.middleware());
 
@@ -102,6 +112,8 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
       }
       const payload = typeof ctx.match === 'string' ? ctx.match.trim() : '';
       if (isAdmin(ctx.from?.id)) {
+        // the ☰ menu (bottom left) for everyone; an admin's /start (re)sets it, never blocking the panel
+        await ctx.api.setMyCommands(STORE_COMMANDS).catch((err) => console.warn('⚠️ [Bot] setMyCommands failed:', err?.message));
         if (await handleManualPurchaseStart(ctx, payload)) return;
         await ctx.reply(
           '👋 *سلام مدیر!*\n\n' +

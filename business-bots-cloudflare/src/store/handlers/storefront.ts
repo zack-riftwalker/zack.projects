@@ -320,6 +320,10 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
     await ensureUiV2(ctx);
     await showShop(ctx);
   });
+  bot.command('products', async (ctx) => {
+    await ensureUiV2(ctx);
+    await showShop(ctx);
+  });
   bot.callbackQuery('ui_menu_shop', async (ctx) => {
     await ctx.answerCallbackQuery();
     await showShop(ctx);

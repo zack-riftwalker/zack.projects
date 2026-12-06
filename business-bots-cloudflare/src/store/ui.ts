@@ -38,6 +38,20 @@ async function sendNew(ctx: StoreContext, text: string, extra: ScreenExtra): Pro
   }
   sent ??= await ctx.reply(text, textExtra(extra) as any);
   ctx.session.screenMsgId = sent.message_id;
+  ctx.session.screenAt = ctx.app.apps.now().getTime();
+}
+
+/**
+ * After this long a screen is likely buried under deliveries, reminders or announcements (sent without the customer's
+ * session, so not tracked): it moves to the bottom instead of being edited out of sight.
+ */
+export const SCREEN_STALE_MS = 10 * 60_000;
+
+/** Called for every customer message: once one is newer than the screen, the screen is no longer the last message. */
+export function noteIncoming(ctx: StoreContext): void {
+  const s = ctx.session;
+  const id = ctx.message?.message_id;
+  if (s && id && s.screenMsgId != null && id > s.screenMsgId && !((s.lastInMsgId ?? 0) > s.screenMsgId)) s.lastInMsgId = id;
 }
 
 /**
@@ -48,6 +62,15 @@ export async function showScreen(ctx: StoreContext, text: string, extra: ScreenE
   const msg = ctx.callbackQuery?.message as (NonNullable<StoreContext['callbackQuery']>['message'] & { photo?: unknown[] }) | undefined;
   const editable = !!msg && ctx.session.screenMsgId != null && msg.message_id === ctx.session.screenMsgId;
   if (!editable) {
+    await sendNew(ctx, text, extra);
+    return;
+  }
+  const buried = (ctx.session.lastInMsgId ?? 0) > msg.message_id || ctx.app.apps.now().getTime() - (ctx.session.screenAt ?? 0) > SCREEN_STALE_MS;
+  if (buried) {
+    // something was sent below it: the screen comes down to the bottom instead of changing out of sight
+    await ctx.api.deleteMessage(msg.chat.id, msg.message_id).catch((err) => {
+      if (err instanceof BudgetExceededError) throw err;
+    });
     await sendNew(ctx, text, extra);
     return;
   }
@@ -69,6 +92,7 @@ export async function showScreen(ctx: StoreContext, text: string, extra: ScreenE
     } else {
       await ctx.editMessageText(text, extra as any);
     }
+    ctx.session.screenAt = ctx.app.apps.now().getTime();
   } catch (err) {
     if (err instanceof BudgetExceededError) throw err;
     if (isGrammy400(err, /message is not modified/i)) return;

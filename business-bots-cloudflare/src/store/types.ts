@@ -17,6 +17,10 @@ export interface PurchaseDraft {
 export interface StoreSession extends SceneSession {
   /** message id of the customer's current «screen» (the only message showScreen may edit) */
   screenMsgId?: number | null;
+  /** epoch ms the screen was last shown or edited (an old one may be buried under other messages) */
+  screenAt?: number;
+  /** id of a customer message newer than the screen: the screen is no longer at the bottom */
+  lastInMsgId?: number;
   /** the old reply keyboard was removed for this customer */
   uiV2?: boolean;
   awaitingDiscountCodeFor?: number | null;

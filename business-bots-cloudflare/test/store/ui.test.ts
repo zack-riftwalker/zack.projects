@@ -21,19 +21,21 @@ describe('button colors', () => {
 function harness() {
   const t = makeTestEnv();
   const api = t.tg.makeApi('store-token');
-  const session: any = {};
+  const now = { ms: Date.UTC(2026, 11, 6, 10) };
+  // a screen shown a minute ago, nothing newer from the customer
+  const session: any = { screenAt: now.ms - 60_000 };
   let editError: Error | null = null;
-  const base: any = { session, api };
+  const base: any = { session, api, app: { apps: { now: () => new Date(now.ms) } } };
   const mk = (cbMessageId: number | null) => ({
     ...base,
-    callbackQuery: cbMessageId == null ? undefined : { message: { message_id: cbMessageId } },
+    callbackQuery: cbMessageId == null ? undefined : { message: { message_id: cbMessageId, chat: { id: C.id } } },
     reply: (text: string, extra: any) => api.sendMessage(C.id, text, extra),
     editMessageText: async (text: string, extra: any) => {
       if (editError) throw editError;
       return api.editMessageText(C.id, cbMessageId!, text, extra);
     },
   });
-  return { t, session, mk, setEditError: (e: Error | null) => { editError = e; } };
+  return { t, session, mk, now, setEditError: (e: Error | null) => { editError = e; } };
 }
 const kb = Markup.inlineKeyboard([[Markup.button.callback('x', 'y')]]).reply_markup;
 
@@ -79,6 +81,60 @@ describe('showScreen', () => {
     await showScreen(h.mk(55) as any, 'hi', { reply_markup: kb });
     expect(h.t.tg.of('sendMessage')).toHaveLength(1);
     expect(h.session.screenMsgId).not.toBe(55);
+  });
+});
+
+describe('showScreen: a screen with something below it comes down', () => {
+  it('a customer message newer than the screen → the old screen is deleted and sent again at the bottom', async () => {
+    const h = harness();
+    h.session.screenMsgId = 55;
+    h.session.lastInMsgId = 60;
+    await showScreen(h.mk(55) as any, 'hi', { reply_markup: kb });
+    expect(h.t.tg.of('editMessageText')).toHaveLength(0);
+    expect(h.t.tg.of('deleteMessage')[0].payload.message_id).toBe(55);
+    expect(h.t.tg.of('sendMessage')).toHaveLength(1);
+    expect(h.session.screenMsgId).toBe(h.t.tg.of('sendMessage')[0].result.message_id);
+    expect(h.session.screenAt).toBe(h.now.ms);
+  });
+
+  it('a screen untouched for over 10 minutes (deliveries / reminders may be below it) comes down too', async () => {
+    const h = harness();
+    h.session.screenMsgId = 55;
+    h.session.screenAt = h.now.ms - 11 * 60_000;
+    await showScreen(h.mk(55) as any, 'hi', { reply_markup: kb });
+    expect(h.t.tg.of('deleteMessage')).toHaveLength(1);
+    expect(h.t.tg.of('sendMessage')).toHaveLength(1);
+  });
+
+  it('an edit keeps the screen fresh', async () => {
+    const h = harness();
+    h.session.screenMsgId = 55;
+    h.session.lastInMsgId = 50; // older than the screen
+    await showScreen(h.mk(55) as any, 'hi', { reply_markup: kb });
+    expect(h.t.tg.of('editMessageText')).toHaveLength(1);
+    expect(h.session.screenAt).toBe(h.now.ms);
+  });
+
+  it('end to end: a text below the screen, then a button on the screen → the screen moves down', async () => {
+    const t = makeTestEnv({ monshi: false });
+    await t.send('store', textUpdate(C, '/start'));
+    const screen = t.tg.of('sendMessage', C.id).at(-1)!.result.message_id;
+    await t.send('store', { ...textUpdate(C, 'https://telegra.ph/x'), message: { ...textUpdate(C, 'https://telegra.ph/x').message, message_id: screen + 5 } });
+    t.tg.reset();
+    await t.send('store', callbackUpdate(C, 'ui_menu_shop', { message_id: screen }));
+    expect(t.tg.of('editMessageText')).toHaveLength(0);
+    expect(t.tg.of('deleteMessage', C.id)[0].payload.message_id).toBe(screen);
+    expect(t.tg.of('sendMessage', C.id)).toHaveLength(1);
+  });
+});
+
+describe('the ☰ command menu', () => {
+  it('/products opens the shop; an admin /start sets /start and /products', async () => {
+    const t = makeTestEnv({ monshi: false });
+    await t.send('store', textUpdate(C, '/products'));
+    expect(t.tg.texts(C.id).at(-1)).toContain('فعلاً محصولی در فروشگاه موجود نیست'); // the shop screen (empty store)
+    await t.send('store', textUpdate({ id: 1001, first_name: 'Admin' }, '/start'));
+    expect(t.tg.of('setMyCommands')[0].payload.commands.map((c: any) => c.command)).toEqual(['start', 'products']);
   });
 });
 
