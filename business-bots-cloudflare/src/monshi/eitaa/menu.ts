@@ -155,6 +155,17 @@ export function buildProductReply(product: EitaaProduct): Built {
   return { text: text + footer.text, entities: [...entities, ...footer.entities.map((e) => ({ ...e, offset: e.offset + base }))] };
 }
 
+/** «خرید X» on an available product: amount + copyable card number + where to send the receipt (like the store bot after the terms) */
+export function buildPayment(product: EitaaProduct, card: { card_number: string; card_holder_name: string }): Built {
+  const o = new Out();
+  o.add('✅ درخواست خرید «' + cleanName(product.name) + '» ثبت شد.\n\n');
+  o.add('💰 مبلغ قابل پرداخت: ' + formatPrice(product.price) + ' تومان\n\n');
+  o.add('💳 شماره کارت (لمس کنید تا کپی شود):\n').code(card.card_number).add('\n');
+  if (card.card_holder_name) o.add('👤 به نام: ' + card.card_holder_name + '\n');
+  o.add('\n📸 بعد از پرداخت، عکس رسید را همین‌جا بفرستید.');
+  return o.done();
+}
+
 // ─── Eitaa entities ──────────────────────────────────────────────────────────
 
 const TYPE_MAP: Record<string, string> = {

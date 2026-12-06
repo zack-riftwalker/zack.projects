@@ -144,6 +144,23 @@ describe('Eitaa auto-reply: matching', () => {
     expect(notifs(t)[1]).toContain('🛒 خرید از ایتا: کلود');
   });
 
+  it('«خرید» with a store card set → amount, copyable card number and «send the receipt here»', async () => {
+    const { t, e } = await setup();
+    q(t.storeDb, "INSERT INTO store_settings (id, card_number, card_holder_name) VALUES (1, '6037991234567890', 'زکریا')");
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);
+    incoming(e, [[1, 'خرید چت']]);
+    ack(e, 50);
+    await t.cron();
+    const [s] = sends(e);
+    expect(s.message).toContain('✅ درخواست خرید «GPT Plus» ثبت شد.');
+    expect(s.message).toContain('💰 مبلغ قابل پرداخت: ' + fa(800000) + ' تومان');
+    expect(s.message).toContain('👤 به نام: زکریا');
+    expect(s.message).toContain('رسید را همین‌جا بفرستید');
+    const code = s.entities.find((x: any) => x._ === 'messageEntityCode');
+    expect(s.message.slice(code.offset, code.offset + code.length)).toBe('6037991234567890');
+    expect(notifs(t)[0]).toContain('🛒 خرید از ایتا: GPT Plus');
+  });
+
   it('prices and menu on request', async () => {
     const { t, e } = await setup();
     q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);

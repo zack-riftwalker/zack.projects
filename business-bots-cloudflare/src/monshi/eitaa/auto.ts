@@ -8,7 +8,7 @@ import * as rules from '../services/rules';
 import { utcIsoNow } from '../../lib/time';
 import { EITAA_BCID } from './client';
 import {
-  buildMenu, buildPrices, buildProductReply, DEFAULT_GREETING, loadEitaaProducts, matchMessage, type Built, type EitaaProduct,
+  buildMenu, buildPayment, buildPrices, buildProductReply, DEFAULT_GREETING, loadEitaaProducts, matchMessage, type Built, type EitaaProduct,
 } from './menu';
 import { sendEitaaText } from './poll';
 
@@ -57,11 +57,13 @@ export async function autoReply(
     else if (m?.kind === 'buy') {
       const name = cleanName(m.product.name);
       reason = '🛒 خرید از ایتا: ' + name;
+      const card = m.product.is_available === 0 ? undefined : await app.apps.store?.db.getStoreSettings();
       plan.push({
         key: 'eitaa_buy_' + m.product.id, label: name,
-        built: plain(m.product.is_available === 0
-          ? '⛔️ «' + name + '» فعلاً ناموجود است؛ به‌زودی پیام می‌دهم.'
-          : '✅ درخواست خرید «' + name + '» ثبت شد؛ به‌زودی پیام می‌دهم.'),
+        built: m.product.is_available === 0
+          ? plain('⛔️ «' + name + '» فعلاً ناموجود است؛ به‌زودی پیام می‌دهم.')
+          : card ? buildPayment(m.product, card)
+          : plain('✅ درخواست خرید «' + name + '» ثبت شد؛ به‌زودی پیام می‌دهم.'),
       });
     }
     if (!plan.length) return reason;
