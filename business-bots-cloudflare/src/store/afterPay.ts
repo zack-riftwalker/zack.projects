@@ -35,10 +35,19 @@ export async function storeFileForUpload(apps: Apps, fileId: string, type: 'phot
     if (!f.file_path) return null;
     const res = await apps.fetch('https://api.telegram.org/file/bot' + apps.store!.cfg.token + '/' + f.file_path);
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    const name = f.file_path.split('/').pop() || (type === 'photo' ? 'photo.jpg' : 'guide.pdf');
-    return new InputFile(new Uint8Array(await res.arrayBuffer()), name);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return new InputFile(bytes, uploadName(f.file_path, bytes));
   } catch (err: any) {
     console.warn('⚠️ [AfterPay] Could not fetch the store file:', err?.message ?? err);
     return null;
   }
+}
+
+/** Telegram's file_path often has no extension («documents/file_0»): without one a PDF arrives as an unopenable file. */
+export function uploadName(filePath: string, bytes: Uint8Array): string {
+  const base = filePath.split('/').pop() || 'file';
+  if (/\.\w{2,5}$/.test(base)) return base;
+  const head = String.fromCharCode(...bytes.slice(0, 4));
+  const ext = head === '%PDF' ? '.pdf' : head.startsWith('\xff\xd8') ? '.jpg' : head === '\x89PNG' ? '.png' : '';
+  return ext ? 'راهنما' + ext : base;
 }

@@ -5,6 +5,7 @@ import { one, q, seedProduct } from '../helpers/seed';
 import { connect } from '../helpers/monshi';
 import { PREPARING_TEXT as MONSHI_PREPARING } from '../../src/monshi/handlers/bridge';
 import { PREPARING_TEXT as STORE_PREPARING } from '../../src/store/bridgeHandlers';
+import { uploadName } from '../../src/store/afterPay';
 
 const CUSTOMER = { id: 2002, first_name: 'Ali', username: 'ali_user' };
 const product = (t: TestEnv, id: number) => one(t.storeDb, 'SELECT after_pay_text, after_pay_entities, after_pay_file_id, after_pay_file_type FROM customer_products WHERE id = ?', id);
@@ -34,6 +35,14 @@ async function buyAndConfirm(t: TestEnv, pid: number, supportChat = true) {
 }
 
 describe('after-payment message', () => {
+  it('upload name: keeps a real extension, adds one from the file bytes when Telegram gave none', () => {
+    const pdf = new Uint8Array([37, 80, 68, 70, 45]);
+    expect(uploadName('documents/file_0', pdf)).toBe('راهنما.pdf');
+    expect(uploadName('documents/guide.pdf', pdf)).toBe('guide.pdf');
+    expect(uploadName('photos/file_3', new Uint8Array([0xff, 0xd8, 0xff, 0]))).toBe('راهنما.jpg');
+    expect(uploadName('documents/file_9', new Uint8Array([1, 2, 3, 4]))).toBe('file_9');
+  });
+
   it('admin sets a PDF with caption → saved with entities and previewed; «حذف» clears it', async () => {
     const t = makeTestEnv({ monshi: false });
     const pid = seedProduct(t);
