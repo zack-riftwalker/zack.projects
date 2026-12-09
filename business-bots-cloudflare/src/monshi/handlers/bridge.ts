@@ -87,7 +87,7 @@ export async function deliverOrder(app: MonshiApp, order: OrderRow): Promise<boo
   const fresh = (await app.db.getOrder(order.id))!;
 
   // store order first: its delivery stamps the warranty end that the completion text shows
-  let text = COMPLETION_TEXT;
+  let text: string | null = COMPLETION_TEXT;
   if (fresh.external_order_id) {
     try {
       await monshiOrderDelivered(app.apps, fresh.external_order_id);
@@ -95,6 +95,12 @@ export async function deliverOrder(app: MonshiApp, order: OrderRow): Promise<boo
     } catch (err: any) {
       console.error(`order_delivered event to the store failed for order ${order.id}`, err?.message ?? err);
     }
+  }
+
+  if (text === null) {
+    console.warn(`order ${order.id}: the store cancelled it meanwhile — no completion message`);
+    await orders.sendOrUpdateChecklist(app, fresh);
+    return true;
   }
 
   try {

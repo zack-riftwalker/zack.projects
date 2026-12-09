@@ -3,12 +3,14 @@ import type { Bot } from 'grammy';
 import type { StoreApp } from '../../apps';
 import { cancelStoreOrder, deliverStoreOrder } from '../../bridge';
 import { Markup, type InlineButton } from '../../lib/markup';
-import { parseLocalDateTime } from '../../lib/time';
+import { formatPrice, parseLocalDateTime } from '../../lib/time';
 import { OPEN_ORDERS_LABEL } from '../labels';
 import type { StoreContext } from '../types';
 import { escapeHtml } from '../utils';
 
-const MAX_SHOWN = 15; // one message holds ≤ 4096 characters
+const MAX_SHOWN = 15;
+const MAX_CHARS = 3800; // one message holds ≤ 4096 characters
+const clip = (s: string, n = 40) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
 type OrderLike = { id: number; product_name: string; customer_telegram_id: number; customer_username?: string | null; decided_at: string | null };
 
@@ -16,8 +18,8 @@ type OrderLike = { id: number; product_name: string; customer_telegram_id: numbe
 export function openOrderHtml(o: OrderLike, name: string | null | undefined, nowMs: number): string {
   const paid = o.decided_at ? parseLocalDateTime(o.decided_at) : null;
   const user = o.customer_username ? ' (@' + escapeHtml(o.customer_username) + ')' : '';
-  return '<b>#' + o.id + '</b> — ' + escapeHtml(o.product_name) + '\n' +
-    '👤 <a href="tg://user?id=' + o.customer_telegram_id + '">' + escapeHtml(name || 'مشتری') + '</a>' + user +
+  return '<b>#' + o.id + '</b> — ' + escapeHtml(clip(o.product_name, 60)) + '\n' +
+    '👤 <a href="tg://user?id=' + o.customer_telegram_id + '">' + escapeHtml(clip(name || 'مشتری')) + '</a>' + user +
     ' — <code>' + o.customer_telegram_id + '</code>' +
     (paid != null ? '\n⏱ ' + Math.max(0, Math.floor((nowMs - paid) / 3600000)) + ' ساعت از پرداخت' : '');
 }
@@ -32,7 +34,16 @@ async function listView(app: StoreApp) {
   const refresh = [Markup.button.callback('🔄 به‌روزرسانی', 'oo_list')];
   if (!rows.length) return { html: '<b>' + OPEN_ORDERS_LABEL + '</b>\n\n✅ سفارش در انتظار تحویل نداریم.', kb: [refresh] };
   const now = app.apps.now().getTime();
-  const shown = rows.slice(0, MAX_SHOWN);
+  const shown: typeof rows = [];
+  const parts: string[] = [];
+  let size = 200;
+  for (const o of rows.slice(0, MAX_SHOWN)) {
+    const part = openOrderHtml(o, o.display_name, now);
+    if (size + part.length > MAX_CHARS) break;
+    size += part.length + 2;
+    shown.push(o);
+    parts.push(part);
+  }
   const kb: InlineButton[][] = [];
   for (const o of shown) {
     // supplier/stock orders are delivered by the engine: their own card, not these buttons
@@ -42,8 +53,8 @@ async function listView(app: StoreApp) {
   }
   kb.push(refresh);
   const html = '<b>' + OPEN_ORDERS_LABEL + '</b> (' + rows.length + ')\n\n' +
-    shown.map((o) => openOrderHtml(o, o.display_name, now)).join('\n\n') +
-    (rows.length > MAX_SHOWN ? '\n\n… و ' + (rows.length - MAX_SHOWN) + ' سفارش دیگر (بعد از تحویل این‌ها نمایش داده می‌شوند)' : '');
+    parts.join('\n\n') +
+    (rows.length > shown.length ? '\n\n… و ' + (rows.length - shown.length) + ' سفارش دیگر (بعد از تحویل این‌ها نمایش داده می‌شوند)' : '');
   return { html, kb };
 }
 
@@ -59,8 +70,9 @@ async function showList(ctx: StoreContext, edit: boolean) {
 /** After an action: the list is redrawn; any other message (the stalled alert) gets a status line and loses its buttons. */
 async function afterAction(ctx: StoreContext, status: string) {
   if (isList(ctx)) return showList(ctx, true);
-  const text = (ctx.callbackQuery?.message as any)?.text ?? '';
-  await ctx.editMessageText(text + '\n\n' + status).catch(() => {});
+  const msg = ctx.callbackQuery?.message as any;
+  // keep the alert's bold title and customer link: only text is appended, so its entities stay valid
+  await ctx.editMessageText((msg?.text ?? '') + '\n\n' + status, { entities: msg?.entities }).catch(() => {});
 }
 
 export function registerOpenOrders(bot: Bot<StoreContext>, isAdmin: (id: number | undefined) => boolean) {
@@ -102,6 +114,12 @@ export function registerOpenOrders(bot: Bot<StoreContext>, isAdmin: (id: number 
     const id = parseInt(ctx.match![1], 10);
     const ok = await cancelStoreOrder(ctx.app.apps, id, ctx.from.id);
     await ctx.answerCallbackQuery({ text: ok ? '❌ سفارش #' + id + ' لغو شد و به مشتری اطلاع داده شد.' : 'ℹ️ سفارش #' + id + ' دیگر قابل لغو نیست.', show_alert: !ok });
-    await afterAction(ctx, ok ? '❌ لغو شد (بازپرداخت را دستی انجام دهید).' : 'ℹ️ این سفارش دیگر قابل لغو نیست.');
+    await afterAction(ctx, ok ? '❌ لغو شد.' : 'ℹ️ این سفارش دیگر قابل لغو نیست.');
+    const order = ok ? await ctx.app.db.getOrderById(id) : undefined;
+    if (order && order.price > 0) {
+      // same follow-up as the order card's cancel: the refund is marked done here (refund_status leaves «pending»)
+      await ctx.reply('💸 سفارش #' + id + ' لغو شد؛ بعد از بازگرداندن ' + formatPrice(order.price) + ' تومان به مشتری، این دکمه را بزنید:',
+        Markup.inlineKeyboard([[Markup.button.callback('✅ بازپرداخت انجام شد', 'fo_refund_' + id)]]));
+    }
   });
 }

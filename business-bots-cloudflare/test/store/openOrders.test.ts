@@ -126,6 +126,59 @@ describe('open orders list (/orders, panel button)', () => {
     expect(toCustomer(t, STORE_TOKEN)).toHaveLength(0);
   });
 
+  it('two concurrent ✅ taps (store list + support chat) send exactly one completion message', async () => {
+    const t = makeTestEnv();
+    await connect(t);
+    await buyAndConfirm(t);
+    await Promise.all([
+      t.send('store', callbackUpdate(ADMIN, 'oo_dlv_1', { text: '📦 سفارش‌های در حال انجام (1)' })),
+      t.send('store', callbackUpdate(ADMIN2, 'oo_dlv_1', { text: '📦 سفارش‌های در حال انجام (1)' })),
+    ]);
+    const all = [...toCustomer(t, MONSHI_TOKEN), ...toCustomer(t, STORE_TOKEN)].filter((x) => x.startsWith('🎉'));
+    expect(all).toHaveLength(1);
+    expect(storeOrder(t).status).toBe('delivered');
+  });
+
+  it('cancel after monshi already delivered is refused (no «cancelled» message after «completed»)', async () => {
+    const t = makeTestEnv();
+    await connect(t);
+    await buyAndConfirm(t);
+    q(t.monshiDb, "UPDATE orders SET status = 'delivered'"); // delivered in the support chat a moment ago, store not yet marked
+    await t.send('store', callbackUpdate(ADMIN, 'oo_cxok_1', { text: '⏰ هشدار' }));
+    expect(storeOrder(t).status).toBe('confirmed');
+    expect(toCustomer(t, STORE_TOKEN)).toHaveLength(0);
+    // and ✅ now only repairs the store side, without a second message
+    await t.send('store', callbackUpdate(ADMIN, 'oo_dlv_1', { text: '⏰ هشدار' }));
+    expect(storeOrder(t).status).toBe('delivered');
+    expect([...toCustomer(t, MONSHI_TOKEN), ...toCustomer(t, STORE_TOKEN)]).toHaveLength(0);
+  });
+
+  it('after a cancel the admin gets the «✅ بازپرداخت انجام شد» button; the alert keeps its formatting', async () => {
+    const t = makeTestEnv();
+    await connect(t);
+    await buyAndConfirm(t);
+    const entities = [{ type: 'bold', offset: 0, length: 5 }];
+    const update = callbackUpdate(ADMIN, 'oo_cxok_1', { text: '⏰ هشدار سفارش معطل!' });
+    update.callback_query.message.entities = entities;
+    await t.send('store', update);
+    expect(t.tg.of('editMessageText', ADMIN.id).at(-1)!.payload).toMatchObject({ text: '⏰ هشدار سفارش معطل!\n\n❌ لغو شد.', entities });
+    expect(t.tg.of('sendMessage', ADMIN.id).at(-1)!.payload.reply_markup.inline_keyboard[0][0].callback_data).toBe('fo_refund_1');
+  });
+
+  it('a long list stays under Telegram\'s 4096 characters', async () => {
+    const t = makeTestEnv({ monshi: false });
+    const pid = seedProduct(t);
+    for (let i = 0; i < 20; i++) {
+      q(t.storeDb, 'INSERT INTO customers (telegram_id, display_name) VALUES (?, ?)', 3000 + i, 'ن'.repeat(120));
+      q(t.storeDb, `INSERT INTO orders (customer_telegram_id, customer_product_id, product_name, price, receipt_file_id, receipt_type, status, decided_at, customer_username)
+        VALUES (?, ?, ?, 5, 'f', 'photo', 'confirmed', datetime('now','+03:30'), ?)`, 3000 + i, pid, 'م'.repeat(100), 'u'.repeat(32));
+    }
+    await t.send('store', textUpdate(ADMIN, '/orders'));
+    const msg = t.tg.of('sendMessage', ADMIN.id).at(-1)!.payload;
+    expect(msg.text.length).toBeLessThan(4096);
+    expect(msg.text).toContain('سفارش دیگر');
+  });
+
   it('the stalled alert names the customer and carries the deliver/cancel buttons', async () => {
     const t = makeTestEnv({ monshi: false });
     const pid = seedProduct(t);

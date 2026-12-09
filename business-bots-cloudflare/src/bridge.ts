@@ -1,6 +1,6 @@
 import type { Apps } from './apps';
 import { deliverOrder, handleOrderPaid, type OrderPaidEvent } from './monshi/handlers/bridge';
-import { nextOrderStatus } from './monshi/db';
+import { ORDER_STATUS_CANCELLED, nextOrderStatus } from './monshi/db';
 import { getCustomerSummary, type CustomerSummary } from './store/customerSummary';
 import { completionText, onOrderCancelledInMonshi, onOrderDelivered, onOrderPaidFailed } from './store/bridgeHandlers';
 import { cancelOrder } from './store/suppliers/fulfillmentActions';
@@ -53,9 +53,11 @@ export async function monshiOrderDelivered(apps: Apps, storeOrderId: number): Pr
   await onOrderDelivered(apps.store, storeOrderId);
 }
 
-/** The «🎉 سفارش شما تکمیل شد!» text of a store order, with its warranty line. */
-export async function storeCompletionText(apps: Apps, storeOrderId: number): Promise<string> {
-  return completionText(apps.store ? await apps.store.db.getOrderById(storeOrderId) : undefined);
+/** The «🎉 سفارش شما تکمیل شد!» text of a store order, with its warranty line; null when the store cancelled it. */
+export async function storeCompletionText(apps: Apps, storeOrderId: number): Promise<string | null> {
+  const order = apps.store ? await apps.store.db.getOrderById(storeOrderId) : undefined;
+  // cancelled in the store meanwhile: the customer already got the cancel message, not a «completed» one
+  return order?.status === 'cancelled' ? null : completionText(order);
 }
 
 /**
@@ -69,7 +71,11 @@ export async function deliverStoreOrder(apps: Apps, orderId: number): Promise<bo
   // supplier/stock orders are delivered by the engine (their own card)
   if (!order || order.status !== 'confirmed' || order.fulfillment) return false;
   const mo = apps.monshi ? await apps.monshi.db.getOrderByExternalId(orderId) : null;
-  if (mo && nextOrderStatus(mo.status) !== null && (await deliverOrder(apps.monshi!, mo))) return true;
+  if (mo && mo.status !== ORDER_STATUS_CANCELLED) {
+    // monshi owns the customer message: a store-bot fallback here could race a concurrent monshi delivery into two messages
+    if (nextOrderStatus(mo.status) !== null) return deliverOrder(apps.monshi!, mo);
+    return (await store.db.markOrderDelivered(orderId)).changes === 1; // monshi already told the customer; only the store side was left
+  }
   if ((await store.db.markOrderDelivered(orderId)).changes === 0) return false;
   try {
     await store.api.sendMessage(order.customer_telegram_id, completionText(await store.db.getOrderById(orderId)));
@@ -83,9 +89,15 @@ export async function deliverStoreOrder(apps: Apps, orderId: number): Promise<bo
 export async function cancelStoreOrder(apps: Apps, orderId: number, adminId: number): Promise<boolean> {
   const store = apps.store!;
   const order = await store.db.getOrderById(orderId);
-  if (!order || order.status !== 'confirmed' || order.fulfillment || !(await cancelOrder(store, order, adminId, null))) return false;
+  if (!order || order.status !== 'confirmed' || order.fulfillment) return false;
+  // monshi's open copy first: if it was just delivered there (a concurrent ✅), the cancel loses and nobody gets two messages
   const mo = apps.monshi ? await apps.monshi.db.getOrderByExternalId(orderId) : null;
-  if (mo) await apps.monshi!.db.cancelOrder(mo.id).catch((err: any) => console.error('❌ [Bridge] monshi cancel failed for order #' + orderId + ':', err?.message ?? err));
+  const moOpen = mo && mo.status !== ORDER_STATUS_CANCELLED;
+  if (moOpen && !(await apps.monshi!.db.cancelOrder(mo.id))) return false;
+  if (!(await cancelOrder(store, order, adminId, null))) {
+    if (moOpen) await apps.monshi!.db.transitionOrder(mo.id, ORDER_STATUS_CANCELLED, mo.status); // put monshi's copy back as it was
+    return false;
+  }
   try {
     await store.api.sendMessage(order.customer_telegram_id,
       '❌ سفارش «' + order.product_name + '» لغو شد.' +
