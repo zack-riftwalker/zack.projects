@@ -24,6 +24,7 @@ import { registerAnnounceScheduleHandler } from './handlers/announceSchedule';
 import { registerPriceScheduleAdmin } from './handlers/priceScheduleAdmin';
 import { registerSupplierPanel, supplierTextMiddleware } from './handlers/supplierPanel';
 import { registerFulfillmentAdmin } from './handlers/fulfillmentAdmin';
+import { registerOpenOrders } from './handlers/openOrders';
 import { registerStockAdmin } from './handlers/stockAdmin';
 import { registerAccountView } from './handlers/accountView';
 import { STAGE_BYPASS_RE } from './supplierInput';
@@ -49,6 +50,10 @@ export function logBotError(err: BotError<any>): void {
 export const STORE_COMMANDS = [
   { command: 'start', description: '🏠 منوی اصلی' },
   { command: 'products', description: '🛍 محصولات' },
+];
+const ADMIN_COMMANDS = [
+  { command: 'orders', description: '📦 سفارش‌های در حال انجام' },
+  { command: 'panel', description: '🎛 پنل مدیریت' },
 ];
 
 export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<StoreContext> {
@@ -114,6 +119,9 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
       if (isAdmin(ctx.from?.id)) {
         // the ☰ menu (bottom left) for everyone; an admin's /start (re)sets it, never blocking the panel
         await ctx.api.setMyCommands(STORE_COMMANDS).catch((err) => console.warn('⚠️ [Bot] setMyCommands failed:', err?.message));
+        // the admin's own ☰ menu also lists the admin commands
+        await ctx.api.setMyCommands([...STORE_COMMANDS, ...ADMIN_COMMANDS], { scope: { type: 'chat', chat_id: ctx.from!.id } })
+          .catch((err) => console.warn('⚠️ [Bot] admin setMyCommands failed:', err?.message));
         if (await handleManualPurchaseStart(ctx, payload)) return;
         await ctx.reply(
           '👋 *سلام مدیر!*\n\n' +
@@ -180,6 +188,7 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
   registerPriceScheduleAdmin(bot, isAdmin);
   registerSupplierPanel(bot, isAdmin);
   registerFulfillmentAdmin(bot, isAdmin);
+  registerOpenOrders(bot, isAdmin);
   registerStockAdmin(bot, isAdmin);
   registerAccountView(bot);
   registerDiscountCodeHandler(bot, isAdmin);

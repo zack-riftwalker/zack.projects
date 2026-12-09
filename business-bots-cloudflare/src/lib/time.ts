@@ -85,6 +85,25 @@ export function formatJalaliDate(isoLike: string): string {
   return `${jy}/${pad2(jm)}/${pad2(jd)}`;
 }
 
+const FA_MONTHS = ['فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور', 'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند'];
+const FA_WEEKDAYS = ['یکشنبه', 'دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنج‌شنبه', 'جمعه', 'شنبه'];
+const faDigits = (s: string) => s.replace(/\d/g, (d) => String.fromCharCode(d.charCodeAt(0) + 0x06f0 - 0x30));
+
+/** Tehran wall clock 'YYYY-MM-DD HH:MM' → «ساعت ۱۴:۳۰ پنج‌شنبه ۱۹ آذر ۱۴۰۵». */
+export function formatJalaliLong(isoLike: string): string {
+  const match = String(isoLike).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+  if (!match) return isoLike;
+  const [, gy, gm, gd, hh, mm] = match.map(Number);
+  const { jy, jm, jd } = toJalaali(gy, gm, gd);
+  const weekday = FA_WEEKDAYS[new Date(Date.UTC(gy, gm - 1, gd)).getUTCDay()];
+  return faDigits(`ساعت ${pad2(hh)}:${pad2(mm)} ${weekday} ${jd} ${FA_MONTHS[jm - 1]} ${jy}`);
+}
+
+/** A warranty length for customers: one day is «۲۴ ساعت», longer ones in days. */
+export function warrantyLengthText(days: number): string {
+  return days === 1 ? '۲۴ ساعت' : faDigits(String(days)) + ' روز';
+}
+
 /** Parses a Tehran wall-clock 'YYYY-MM-DD HH:MM[:SS]' string to epoch ms (null if malformed). */
 export function parseLocalDateTime(isoLike: string): number | null {
   const match = String(isoLike).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);

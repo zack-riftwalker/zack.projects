@@ -5,6 +5,8 @@ import { escapeMarkdown } from './utils';
 import { isAdminId } from './config';
 import type { StoreContext } from './types';
 import { afterPayProduct, sendAfterPay } from './afterPay';
+import type { Order } from './db';
+import { formatJalaliLong, warrantyLengthText } from '../lib/time';
 
 // Customer-facing texts. The preparing text mirrors the one monshi sends from
 // the support account — used here only as the fallback when monshi could not
@@ -18,6 +20,13 @@ export const COMPLETION_TEXT =
   '🎉 سفارش شما تکمیل شد!\n\n' +
   '✅ لطفاً مراحل فعال‌سازی را طی کنید.\n' +
   '📣 کانال ما: @mai_academia';
+
+/** COMPLETION_TEXT with the order's warranty under the title (computed at delivery, Tehran time). */
+export function completionText(order: Pick<Order, 'warranty_days' | 'warranty_expires_at'> | undefined): string {
+  if (!order?.warranty_days || !order.warranty_expires_at) return COMPLETION_TEXT;
+  const line = '🛡 گارانتی: ' + warrantyLengthText(order.warranty_days) + ' — معتبر تا ' + formatJalaliLong(order.warranty_expires_at);
+  return COMPLETION_TEXT.replace('\n\n', '\n\n' + line + '\n\n');
+}
 
 /** Monshi's "order delivered" signal: flips the order to delivered and starts the clocks. */
 export async function onOrderDelivered(app: StoreApp, orderIdRaw: unknown): Promise<void> {
@@ -124,7 +133,7 @@ export function registerBridgeHandler(bot: Bot<StoreContext>) {
 
     const order = await ctx.app.db.getOrderById(orderId);
     try {
-      await ctx.api.sendMessage(order!.customer_telegram_id, COMPLETION_TEXT);
+      await ctx.api.sendMessage(order!.customer_telegram_id, completionText(order));
     } catch (err: any) {
       console.error('❌ [Bridge] Completion message failed for order #' + orderId + ':', err.message);
     }

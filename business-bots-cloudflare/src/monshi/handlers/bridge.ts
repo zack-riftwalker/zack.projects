@@ -4,7 +4,7 @@
  * src/bridge.ts. Replaces the legacy JSON-over-private-channel protocol.
  */
 import type { MonshiApp } from '../../apps';
-import { monshiOrderDelivered } from '../../bridge';
+import { monshiOrderDelivered, storeCompletionText } from '../../bridge';
 import { Markup } from '../../lib/markup';
 import { ORDER_STATUS_CANCELLED, ORDER_STATUS_DELIVERED, nextOrderStatus, type OrderRow } from '../db';
 import * as orders from '../services/orders';
@@ -86,9 +86,20 @@ export async function deliverOrder(app: MonshiApp, order: OrderRow): Promise<boo
   }
   const fresh = (await app.db.getOrder(order.id))!;
 
+  // store order first: its delivery stamps the warranty end that the completion text shows
+  let text = COMPLETION_TEXT;
+  if (fresh.external_order_id) {
+    try {
+      await monshiOrderDelivered(app.apps, fresh.external_order_id);
+      text = await storeCompletionText(app.apps, fresh.external_order_id);
+    } catch (err: any) {
+      console.error(`order_delivered event to the store failed for order ${order.id}`, err?.message ?? err);
+    }
+  }
+
   try {
     await app.api.sendMessage(
-      fresh.chat_id, COMPLETION_TEXT,
+      fresh.chat_id, text,
       fresh.business_connection_id ? { business_connection_id: fresh.business_connection_id } : {},
     );
   } catch (err: any) {
@@ -108,14 +119,6 @@ export async function deliverOrder(app: MonshiApp, order: OrderRow): Promise<boo
   }
 
   await orders.sendOrUpdateChecklist(app, fresh);
-
-  if (fresh.external_order_id) {
-    try {
-      await monshiOrderDelivered(app.apps, fresh.external_order_id);
-    } catch (err: any) {
-      console.error(`order_delivered event to the store failed for order ${order.id}`, err?.message ?? err);
-    }
-  }
   return true;
 }
 

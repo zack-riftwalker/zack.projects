@@ -29,6 +29,8 @@ export interface Order {
   cancelled_by?: number | null; refund_status?: string | null; refunded_at?: string | null;
   /** a timestamp while a delivery is being sent (SUPPLIER_PLAN.md §7.5); NULL = nobody is sending */
   delivery_claimed_at?: string | null;
+  /** «✅ همه موارد بالا را خواندم و می‌پذیرم» pressed (Tehran wall clock); NULL on older orders */
+  terms_accepted_at?: string | null;
 }
 export interface DiscountCode {
   id: number; code: string; customer_product_id: number; discount_type: 'percent' | 'fixed';
@@ -412,14 +414,15 @@ export class StoreDb {
   async createOrder(p: {
     customerTelegramId: number; customerProductId: number; productName: string; price: number;
     receiptFileId: string; receiptType: string; discountCodeId?: number | null; receiptUniqueId?: string | null;
-    customerUsername?: string | null;
+    customerUsername?: string | null; termsAcceptedAt?: string | null;
   }) {
     const r = await this.q(`
     INSERT INTO orders
-      (customer_telegram_id, customer_product_id, product_name, price, receipt_file_id, receipt_type, discount_code_id, receipt_unique_id, customer_username)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (customer_telegram_id, customer_product_id, product_name, price, receipt_file_id, receipt_type, discount_code_id, receipt_unique_id, customer_username,
+       terms_accepted_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `, p.customerTelegramId, p.customerProductId, p.productName, p.price, p.receiptFileId, p.receiptType, p.discountCodeId || null, p.receiptUniqueId || null,
-      p.customerUsername || null).run();
+      p.customerUsername || null, p.termsAcceptedAt ?? null).run();
     return { lastInsertRowid: r.meta.last_row_id };
   }
 
@@ -611,6 +614,14 @@ export class StoreDb {
       stmts.push(this.q('UPDATE orders SET ' + column + ' = 1 WHERE id IN (' + chunk.map(() => '?').join(',') + ')', ...chunk));
     }
     if (stmts.length) await this.db.batch(stmts);
+  }
+
+  /** Paid orders waiting for delivery, oldest first, with the customer's name (the open-orders list). */
+  async getOpenOrders(): Promise<(Order & { display_name: string | null })[]> {
+    const r = await this.q(`
+      SELECT o.*, c.display_name FROM orders o LEFT JOIN customers c ON c.telegram_id = o.customer_telegram_id
+      WHERE  o.status = 'confirmed' ORDER BY o.decided_at, o.id`).all<Order & { display_name: string | null }>();
+    return r.results;
   }
 
   async getStalledConfirmedOrders(thresholdHours: number): Promise<Order[]> {

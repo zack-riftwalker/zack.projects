@@ -272,7 +272,13 @@ describe('shop screens', () => {
     expect(prod.reply_markup.inline_keyboard[1][0]).toMatchObject({ callback_data: 'ui_pay_' + pid, style: 'success' });
     expect(prod.reply_markup.inline_keyboard[0][0]).toMatchObject({ callback_data: 'cust_disc_enter_' + pid, style: 'primary' });
     const agree = t.tg.of('editMessageText')[2].payload;
-    expect(agree.reply_markup.inline_keyboard[0]).toMatchObject([{ callback_data: 'cust_agree_' + pid, style: 'success' }, { callback_data: 'cust_decline_' + pid, style: 'danger' }]);
+    // the long accept text gets its own row
+    expect(agree.reply_markup.inline_keyboard.slice(0, 2)).toMatchObject([
+      [{ text: '✅ همه موارد بالا را خواندم و می‌پذیرم', callback_data: 'cust_agree_' + pid, style: 'success' }],
+      [{ callback_data: 'cust_decline_' + pid, style: 'danger' }],
+    ]);
+    // no card number before the accept press
+    expect(agree.text).not.toContain('شماره کارت');
     expect(t.tg.of('editMessageText')[3].payload.text).toContain('6037-1234-1234-1234');
 
     await t.send('store', photoUpdate(C));
@@ -298,7 +304,7 @@ describe('shop screens', () => {
     const agree = lastSend(t).payload;
     expect(agree.text.startsWith('✅ کد تخفیف اعمال شد!\n\n📦 GPT_Plus *x*')).toBe(true);
     expect(agree.text).toContain('قیمت با تخفیف');
-    expect(agree.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data)).toEqual(['cust_agree_' + pid, 'cust_decline_' + pid]);
+    expect(agree.reply_markup.inline_keyboard.slice(0, 2).flat().map((b: any) => b.callback_data)).toEqual(['cust_agree_' + pid, 'cust_decline_' + pid]);
     const drop = t.tg.of('editMessageReplyMarkup', C.id).at(-1)!.payload;
     expect(drop).toMatchObject({ message_id: promptId, reply_markup: { inline_keyboard: [] } });
     // the new message is now the screen

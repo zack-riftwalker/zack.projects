@@ -22,8 +22,9 @@ describe('store: /start', () => {
     expect(q(t.storeDb, 'SELECT * FROM customers')).toHaveLength(0);
     const sent = t.tg.of('sendMessage', ADMIN.id)[0];
     expect(sent.payload.text).toContain('سلام مدیر!');
-    // 6 rows: the «🔌 API تأمین‌کننده» row was added in the supplier milestone (S3)
-    expect(sent.payload.reply_markup.keyboard).toHaveLength(6);
+    // 7 rows: «🔌 API تأمین‌کننده» (S3), then «📦 سفارش‌های در حال انجام» on top
+    expect(sent.payload.reply_markup.keyboard).toHaveLength(7);
+    expect(sent.payload.reply_markup.keyboard[0]).toEqual([{ text: '📦 سفارش‌های در حال انجام' }]);
   });
 });
 

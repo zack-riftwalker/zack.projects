@@ -1,8 +1,9 @@
 import type { Api } from 'grammy';
 import { Markup } from '../../lib/markup';
 import { formatPrice } from '../utils';
+import { formatJalaliDateTime } from '../../lib/time';
 
-export function buildReceiptCaption({ customer, order, duplicateOf, history, priceNow }: {
+export function buildReceiptCaption({ customer, order, duplicateOf, history, priceNow, termsAcceptedAt }: {
   customer: { id: number; firstName?: string; username?: string | null };
   order: { productName: string; price: number };
   /** an earlier order that used the very same receipt file */
@@ -11,6 +12,8 @@ export function buildReceiptCaption({ customer, order, duplicateOf, history, pri
   history?: number | null;
   /** the product's price today, when it differs from the one the customer agreed to (a sale started or ended since) */
   priceNow?: number | null;
+  /** when the customer accepted the product's terms (Tehran wall clock) */
+  termsAcceptedAt?: string | null;
 }): string {
   const username = customer.username ? ' (@' + customer.username + ')' : '';
   const lines = [
@@ -21,11 +24,12 @@ export function buildReceiptCaption({ customer, order, duplicateOf, history, pri
     '📦 محصول: ' + order.productName,
     '💰 قیمت: ' + formatPrice(order.price) + ' تومان',
   ];
+  if (termsAcceptedAt) lines.push('📜 شرایط را پذیرفته: ' + formatJalaliDateTime(termsAcceptedAt));
   if (history !== undefined && history !== null) {
     lines.push(history > 0 ? '🧾 سابقه: ' + history + ' خرید تأییدشده' : '🆕 اولین خرید این مشتری');
   }
   if (priceNow != null) {
-    lines.push('⚠️ قیمت فعلی محصول ' + formatPrice(priceNow) + ' تومان است؛ مشتری با قیمت زمان «موافقم» پرداخت کرده.');
+    lines.push('⚠️ قیمت فعلی محصول ' + formatPrice(priceNow) + ' تومان است؛ مشتری با قیمت زمان پذیرش شرایط پرداخت کرده.');
   }
   if (duplicateOf) {
     lines.push('', '⚠️ هشدار: همین فایل رسید قبلاً برای سفارش #' + duplicateOf.id +

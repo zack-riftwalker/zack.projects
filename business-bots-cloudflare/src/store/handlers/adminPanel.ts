@@ -1,6 +1,6 @@
 import type { Bot } from 'grammy';
 import { Markup } from '../../lib/markup';
-import { MANUAL_PURCHASE_LABEL, REFERRAL_LABEL, REPORT_LABEL, SUPPLIER_LABEL } from '../labels';
+import { MANUAL_PURCHASE_LABEL, REFERRAL_LABEL, REPORT_LABEL, SUPPLIER_LABEL, OPEN_ORDERS_LABEL } from '../labels';
 import { SOURCE_LINK_LABEL } from './sourceLink';
 import { PRODUCT_ORDER_LABEL, registerProductOrder } from './productOrder';
 import type { StoreContext } from '../types';
@@ -18,6 +18,7 @@ const LABEL = {
   supplier: SUPPLIER_LABEL,
   sourceLink: SOURCE_LINK_LABEL,
   productOrder: PRODUCT_ORDER_LABEL,
+  openOrders: OPEN_ORDERS_LABEL,
 };
 
 /** Pressing any of these leaves a half-finished wizard instead of becoming its input. */
@@ -25,6 +26,7 @@ export const ADMIN_PANEL_LABELS: string[] = Object.values(LABEL);
 
 export function adminPanelKeyboard() {
   return Markup.keyboard([
+    [LABEL.openOrders],
     [LABEL.announce, LABEL.report],
     [LABEL.addProduct, LABEL.editProduct],
     [LABEL.deactProduct, LABEL.discountCode],

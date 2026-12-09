@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ADMIN, ADMIN2 } from '../helpers/env';
 import { textUpdate } from '../helpers/updates';
 import { one, q } from '../helpers/seed';
-import { COMPLETION_TEXT } from '../../src/store/bridgeHandlers';
+import { completionText } from '../../src/store/bridgeHandlers';
 import { at, callbackDataOf, press, say } from './helpers';
 import {
   adminTexts, buy, completedOrder, confirm, CUSTOMER, events, failedOrder, iso, orderRow, pressAs, posts, sayAs, seedStock, shop, soRow,
@@ -251,7 +251,7 @@ describe('🙋 خودم تحویل می‌دهم (fo_self / fo_done / fo_undo)',
 
     t.tg.reset();
     await press(t, 'fo_done_' + orderId);
-    expect(t.tg.texts(CUSTOMER.id)).toEqual([COMPLETION_TEXT]);
+    expect(t.tg.texts(CUSTOMER.id)).toEqual([completionText(orderRow(t, orderId) as any)]);
     const o = orderRow(t, orderId);
     expect(o).toMatchObject({ status: 'delivered', fulfillment: 'manual_outside' });
     expect(o.delivered_at).toBeTruthy();

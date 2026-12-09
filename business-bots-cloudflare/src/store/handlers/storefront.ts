@@ -184,6 +184,8 @@ function isWarrantyActive(order: Order): boolean {
 
 // ─── Agree step (shared by "no code" and "code applied" paths) ───────────────
 
+export const AGREE_BUTTON = '✅ همه موارد بالا را خواندم و می‌پذیرم';
+
 async function showAgreeScreen(ctx: StoreContext, product: CustomerProduct, finalPrice: number, discountCodeId: number | null, prefix = '') {
   ctx.session.pendingPurchase = {
     productId: product.id,
@@ -207,10 +209,8 @@ async function showAgreeScreen(ctx: StoreContext, product: CustomerProduct, fina
   await showScreen(ctx, body.text, {
     entities: body.entities,
     ...Markup.inlineKeyboard([
-      [
-        Markup.button.callback('✅ موافقم', 'cust_agree_' + product.id, 'success'),
-        Markup.button.callback('❌ انصراف', 'cust_decline_' + product.id, 'danger'),
-      ],
+      [Markup.button.callback(AGREE_BUTTON, 'cust_agree_' + product.id, 'success')],
+      [Markup.button.callback('❌ انصراف', 'cust_decline_' + product.id, 'danger')],
       [HOME_BTN()],
     ]),
   });
@@ -596,6 +596,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
       discountCodeId: usePending ? pending.discountCodeId : null,
       basePrice: product.price,
       createdAt: ctx.app.apps.now().getTime(),
+      termsAcceptedAt: tehranDateTime(ctx.app.apps.now()),
     };
     ctx.session.pendingPurchase = null;
 
@@ -698,6 +699,8 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
         customerProductId: productId,
         productName, price, receiptFileId, receiptType, discountCodeId, receiptUniqueId,
         customerUsername: ctx.from.username ?? null,
+        // the «✅ … می‌پذیرم» press that opened this receipt step (older drafts have none)
+        termsAcceptedAt: pending.termsAcceptedAt ?? null,
       });
       orderId = result.lastInsertRowid;
       await dropCheckoutDraft(ctx, ctx.from.id);
@@ -720,6 +723,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
         username: ctx.from.username || null,
       },
       order: { productName, price },
+      termsAcceptedAt: pending.termsAcceptedAt ?? null,
       duplicateOf,
       history,
       priceNow: pending.basePrice != null && pending.basePrice !== product.price ? product.price : null,
@@ -904,6 +908,7 @@ async function onReupload(ctx: StoreContext) {
   ctx.session.awaitingReceiptFor = {
     productId: product.id, productName: order.product_name, price: order.price,
     discountCodeId: order.discount_code_id, createdAt: ctx.app.apps.now().getTime(),
+    termsAcceptedAt: order.terms_accepted_at ?? null, // the new receipt is for the same accepted purchase
   };
   ctx.session.pendingPurchase = null;
   await ctx.answerCallbackQuery();

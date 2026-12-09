@@ -1,7 +1,11 @@
 import type { Apps } from './apps';
-import { handleOrderPaid, type OrderPaidEvent } from './monshi/handlers/bridge';
+import { deliverOrder, handleOrderPaid, type OrderPaidEvent } from './monshi/handlers/bridge';
+import { nextOrderStatus } from './monshi/db';
 import { getCustomerSummary, type CustomerSummary } from './store/customerSummary';
-import { onOrderCancelledInMonshi, onOrderDelivered, onOrderPaidFailed } from './store/bridgeHandlers';
+import { completionText, onOrderCancelledInMonshi, onOrderDelivered, onOrderPaidFailed } from './store/bridgeHandlers';
+import { cancelOrder } from './store/suppliers/fulfillmentActions';
+import { formatPrice } from './lib/time';
+import { ACTIVATION_CONTACT } from './store/labels';
 import { afterPayProduct, sendAfterPay, storeFileForUpload } from './store/afterPay';
 
 export type { OrderPaidEvent };
@@ -47,6 +51,49 @@ async function sendAfterPayFromSupport(apps: Apps, storeOrderId: number, to: { c
 export async function monshiOrderDelivered(apps: Apps, storeOrderId: number): Promise<void> {
   if (!apps.store) return;
   await onOrderDelivered(apps.store, storeOrderId);
+}
+
+/** The «🎉 سفارش شما تکمیل شد!» text of a store order, with its warranty line. */
+export async function storeCompletionText(apps: Apps, storeOrderId: number): Promise<string> {
+  return completionText(apps.store ? await apps.store.db.getOrderById(storeOrderId) : undefined);
+}
+
+/**
+ * «✅ تحویل شد» pressed in the store (open-orders list, stalled alert, fallback notice). A paid order that monshi
+ * still has open is delivered there (completion from the support account + checklist); otherwise the store bot
+ * tells the customer. false: the order is not waiting for delivery (already delivered/cancelled, or a double tap).
+ */
+export async function deliverStoreOrder(apps: Apps, orderId: number): Promise<boolean> {
+  const store = apps.store!;
+  const order = await store.db.getOrderById(orderId);
+  // supplier/stock orders are delivered by the engine (their own card)
+  if (!order || order.status !== 'confirmed' || order.fulfillment) return false;
+  const mo = apps.monshi ? await apps.monshi.db.getOrderByExternalId(orderId) : null;
+  if (mo && nextOrderStatus(mo.status) !== null && (await deliverOrder(apps.monshi!, mo))) return true;
+  if ((await store.db.markOrderDelivered(orderId)).changes === 0) return false;
+  try {
+    await store.api.sendMessage(order.customer_telegram_id, completionText(await store.db.getOrderById(orderId)));
+  } catch (err: any) {
+    console.error('❌ [Bridge] Completion message failed for order #' + orderId + ':', err?.message ?? err);
+  }
+  return true;
+}
+
+/** «❌ لغو شد» pressed in the store: cancels the paid order (refund pending), closes monshi's copy silently, tells the customer. */
+export async function cancelStoreOrder(apps: Apps, orderId: number, adminId: number): Promise<boolean> {
+  const store = apps.store!;
+  const order = await store.db.getOrderById(orderId);
+  if (!order || order.status !== 'confirmed' || order.fulfillment || !(await cancelOrder(store, order, adminId, null))) return false;
+  const mo = apps.monshi ? await apps.monshi.db.getOrderByExternalId(orderId) : null;
+  if (mo) await apps.monshi!.db.cancelOrder(mo.id).catch((err: any) => console.error('❌ [Bridge] monshi cancel failed for order #' + orderId + ':', err?.message ?? err));
+  try {
+    await store.api.sendMessage(order.customer_telegram_id,
+      '❌ سفارش «' + order.product_name + '» لغو شد.' +
+      (order.price > 0 ? '\n\n💸 مبلغ پرداختی شما (' + formatPrice(order.price) + ' تومان) بازگردانده می‌شود. برای پیگیری به ' + ACTIVATION_CONTACT + ' پیام دهید.' : ''));
+  } catch (err: any) {
+    console.warn('⚠️ [Bridge] cancel message to ' + order.customer_telegram_id + ' failed:', err?.message ?? err);
+  }
+  return true;
 }
 
 /** monshi → store: the owner cancelled an order that came from the store (the store has no «cancelled» status). */

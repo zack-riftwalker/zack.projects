@@ -127,7 +127,7 @@ export const CANCEL_SQL = {
 };
 
 /**
- * «❌ لغو سفارش» (SUPPLIER_PLAN.md §8.3), one batch: the order, the discount code back to its owner, the referral
+ * «❌ لغو سفارش» (SUPPLIER_PLAN.md §8.3; also a plain paid order from the open-orders list), one batch: the order, the discount code back to its owner, the referral
  * un-qualified, supplier orders neutralized, a reserved stock account released. Every statement after the first
  * is guarded by the new `cancelled` state written by THIS admin at THIS second.
  */
@@ -140,7 +140,7 @@ export async function cancelOrder(app: StoreApp, order: Order, adminId: number, 
   const rs = await app.raw.batch([
     q(app, `UPDATE orders SET status = 'cancelled', cancel_reason = ?, cancelled_at = ?, cancelled_by = ?,
             refund_status = CASE WHEN price > 0 THEN 'pending' ELSE 'none' END, needs_action_reason = NULL, needs_action_at = NULL
-            WHERE id = ? AND status = 'confirmed' AND fulfillment IN ('supplier', 'manual_outside', 'stock', 'manual_text')
+            WHERE id = ? AND status = 'confirmed' AND (fulfillment IS NULL OR fulfillment IN ('supplier', 'manual_outside', 'stock', 'manual_text'))
               AND (delivery_claimed_at IS NULL OR delivery_claimed_at < ?)`, reason, now, adminId, order.id, claimCutoff(app)),
     q(app, `${CANCEL_SQL.redemption} AND ${guard.sql}`, order.id, order.customer_telegram_id, order.id, ...guard.args),
     q(app, `${CANCEL_SQL.referral} AND ${guard.sql}`, order.customer_telegram_id, order.id, ...guard.args),

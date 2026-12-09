@@ -12,6 +12,8 @@ export interface PurchaseDraft {
   basePrice?: number;
   /** epoch ms when the customer agreed to the terms (receipt drafts expire, see RECEIPT_DRAFT_TTL_MS) */
   createdAt?: number;
+  /** Tehran wall clock of the «✅ … می‌پذیرم» press, saved on the order */
+  termsAcceptedAt?: string | null;
 }
 
 export interface StoreSession extends SceneSession {

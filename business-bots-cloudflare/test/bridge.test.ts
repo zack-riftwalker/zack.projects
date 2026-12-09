@@ -3,7 +3,7 @@ import { ADMIN, ADMIN2, MONSHI_TOKEN, OWNER, STORE_TOKEN, makeTestEnv, type Test
 import { callbackUpdate, photoUpdate, textUpdate } from './helpers/updates';
 import { one, q, seedProduct } from './helpers/seed';
 import { connect } from './helpers/monshi';
-import { COMPLETION_TEXT as STORE_COMPLETION, PREPARING_TEXT as STORE_PREPARING } from '../src/store/bridgeHandlers';
+import { COMPLETION_TEXT as STORE_COMPLETION, PREPARING_TEXT as STORE_PREPARING, completionText } from '../src/store/bridgeHandlers';
 import { COMPLETION_TEXT as MONSHI_COMPLETION, PREPARING_TEXT as MONSHI_PREPARING } from '../src/monshi/handlers/bridge';
 
 const CUSTOMER = { id: 2002, first_name: 'Ali', username: 'ali_user' };
@@ -25,6 +25,9 @@ async function purchase(t: TestEnv, opts: { supportChat?: boolean } = {}) {
 const confirm = (t: TestEnv) => t.send('store', callbackUpdate(ADMIN, 'order_confirm_1', { caption: 'CAP', chatId: ADMIN.id }));
 const pressDelivered = (t: TestEnv, user: { id: number }, orderId = 1) =>
   t.send('monshi', callbackUpdate(user, 'orddlv:' + orderId, { chatId: CUSTOMER.id, message_id: 555, text: MONSHI_PREPARING }));
+
+/** the completion text with store order #1's warranty line (the product has a warranty) */
+const delivered = (t: { storeDb: any }) => completionText(one(t.storeDb, 'SELECT warranty_days, warranty_expires_at FROM orders WHERE id = 1'));
 
 describe('bridge: store ⇄ monshi order flow', () => {
   it('the customer-facing texts are identical on both sides', () => {
@@ -56,7 +59,8 @@ describe('bridge: store ⇄ monshi order flow', () => {
 
     t.tg.reset();
     await pressDelivered(t, OWNER);
-    expect(t.tg.of('sendMessage', CUSTOMER.id).map((c) => c.payload)).toEqual([{ chat_id: CUSTOMER.id, text: MONSHI_COMPLETION, business_connection_id: 'bc1' }]);
+    expect(t.tg.of('sendMessage', CUSTOMER.id).map((c) => c.payload)).toEqual([{ chat_id: CUSTOMER.id, text: delivered(t), business_connection_id: 'bc1' }]);
+    expect(delivered(t)).toContain('🛡 گارانتی: ۷ روز — معتبر تا ساعت ');
     expect(t.tg.of('editMessageReplyMarkup')[0].payload).toMatchObject({ chat_id: CUSTOMER.id, message_id: 555, business_connection_id: 'bc1' });
     expect(t.tg.of('editMessageChecklist')).toHaveLength(1);
     expect(one(t.monshiDb, 'SELECT status FROM orders').status).toBe('delivered');
@@ -81,7 +85,7 @@ describe('bridge: store ⇄ monshi order flow', () => {
     t.tg.reset();
     await t.send('monshi', callbackUpdate(OWNER, 'ord_next:1'));
     expect(one(t.monshiDb, 'SELECT status FROM orders').status).toBe('delivered');
-    expect(t.tg.texts(CUSTOMER.id)).toEqual([MONSHI_COMPLETION]);
+    expect(t.tg.texts(CUSTOMER.id)).toEqual([delivered(t)]);
     expect(one(t.storeDb, 'SELECT status FROM orders').status).toBe('delivered');
   });
 
@@ -93,7 +97,7 @@ describe('bridge: store ⇄ monshi order flow', () => {
     await t.send('monshi', callbackUpdate(OWNER, 'ord_next:1'));
     await t.send('monshi', callbackUpdate(OWNER, 'ord_next:1'));
     await pressDelivered(t, OWNER);
-    expect(t.tg.of('sendMessage', CUSTOMER.id).filter((c) => c.payload.text === MONSHI_COMPLETION)).toHaveLength(1);
+    expect(t.tg.of('sendMessage', CUSTOMER.id).filter((c) => c.payload.text === delivered(t))).toHaveLength(1);
   });
 
   it('two concurrent «✅ تحویل شد» taps deliver exactly once', async () => {
@@ -103,7 +107,7 @@ describe('bridge: store ⇄ monshi order flow', () => {
     await confirm(t);
     t.tg.reset();
     await Promise.all([pressDelivered(t, OWNER), pressDelivered(t, OWNER)]);
-    expect(t.tg.of('sendMessage', CUSTOMER.id).filter((c) => c.payload.text === MONSHI_COMPLETION)).toHaveLength(1);
+    expect(t.tg.of('sendMessage', CUSTOMER.id).filter((c) => c.payload.text === delivered(t))).toHaveLength(1);
     expect(one(t.monshiDb, 'SELECT status FROM orders').status).toBe('delivered');
   });
 
@@ -180,7 +184,7 @@ describe('bridge: fallback when the support account cannot reach the customer', 
 
     t.tg.reset();
     await t.send('store', callbackUpdate(ADMIN, 'order_deliver_1', { text: 'notice', chatId: ADMIN.id }));
-    expect(t.tg.texts(CUSTOMER.id)).toEqual([STORE_COMPLETION]);
+    expect(t.tg.texts(CUSTOMER.id)).toEqual([delivered(t)]);
     expect(one(t.storeDb, 'SELECT status, expires_at FROM orders').status).toBe('delivered');
     expect(t.tg.of('editMessageText').at(-1)!.payload.text).toContain('✅ تحویل شد و به مشتری اطلاع داده شد.');
 

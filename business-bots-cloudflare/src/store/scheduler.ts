@@ -5,6 +5,7 @@ import { formatJalaliDate, parseLocalDateTime } from './utils';
 import { tehranDateTime, tehranParts } from '../lib/time';
 import { RENEWAL_NOTE } from './labels';
 import type { Order } from './db';
+import { openOrderHtml, orderActionRow } from './handlers/openOrders';
 
 export const STALLED_THRESHOLD_HOURS = 20; // alert admins 20h after confirm (24h promise)
 const RESERVE = 6;
@@ -75,17 +76,20 @@ export async function sendReminders(app: StoreApp): Promise<boolean> {
 export async function checkStalledOrders(app: StoreApp): Promise<void> {
   const budget = app.apps.budget;
   for (const order of await app.db.getStalledConfirmedOrders(STALLED_THRESHOLD_HOURS)) {
-    if (budget.remaining() <= RESERVE + app.cfg.adminIds.length) return;
-    const msg =
-      '⏰ هشدار سفارش معطل!\n\n' +
-      'سفارش #' + order.id + ' («' + order.product_name + '») بیش از ' + STALLED_THRESHOLD_HOURS +
-      ' ساعت پیش تایید شده ولی هنوز تحویل نشده است.\n' +
-      '👤 مشتری: ' + order.customer_telegram_id + '\n\n' +
+    if (budget.remaining() <= RESERVE + app.cfg.adminIds.length + 1) return;
+    const customer = await app.db.getCustomerByTelegramId(order.customer_telegram_id) as { display_name?: string } | undefined;
+    const html =
+      '⏰ <b>هشدار سفارش معطل!</b>\n\n' +
+      openOrderHtml(order, customer?.display_name, app.apps.now().getTime()) + '\n\n' +
+      'بیش از ' + STALLED_THRESHOLD_HOURS + ' ساعت پیش تایید شده ولی هنوز تحویل نشده است.\n' +
       '⚠️ مهلت ۲۴ ساعته‌ی قول داده‌شده در حال تمام شدن است!';
+    const kb = Markup.inlineKeyboard([order.fulfillment
+      ? [Markup.button.callback('🔎 کارت سفارش', 'fo_open_' + order.id)]
+      : orderActionRow(order.id)]);
 
     for (const adminId of app.cfg.adminIds) {
       try {
-        await app.api.sendMessage(adminId, msg);
+        await app.api.sendMessage(adminId, html, { parse_mode: 'HTML', ...kb });
       } catch (err: any) {
         console.warn('⚠️ [Scheduler] Stalled alert to admin ' + adminId + ' failed:', err.message);
       }

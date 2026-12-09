@@ -35,3 +35,6 @@ export const SUPPLIER_CONFIRM_TEXT = (productName: string): string =>
   '✅ پرداخت شما تایید شد! سفارش «' + productName + '» با موفقیت ثبت شد.\n\n' +
   '⏳ اکانت شما در حال آماده‌سازی است و همین‌جا در ربات برایتان ارسال می‌شود (معمولاً چند دقیقه، حداکثر تا ۲۴ ساعت).\n\n' +
   'ممنون از صبوری شما 🙏';
+
+/** Admin panel: paid orders still waiting for delivery (also /orders). */
+export const OPEN_ORDERS_LABEL = '📦 سفارش‌های در حال انجام';

@@ -3,7 +3,7 @@ import type { StoreApp } from '../../apps';
 import { Markup, type InlineButton } from '../../lib/markup';
 import { buildPagedKeyboard, escapeHtml, formatPrice } from '../utils';
 import { ACTIVATION_CONTACT } from '../labels';
-import { COMPLETION_TEXT } from '../bridgeHandlers';
+import { completionText } from '../bridgeHandlers';
 import { logEvent } from '../events';
 import { buildDecisionCard, buildOrderCard, historyText } from '../suppliers/decisionCard';
 import {
@@ -376,14 +376,14 @@ export function registerFulfillmentAdmin(bot: Bot<StoreContext>, isAdmin: (id: n
     const order = await liveOrder(ctx, parseInt(ctx.match[1], 10), ['manual_outside']);
     if (!order) return;
     if (!(await finishSelfDelivery(ctx.app, order.id, ctx.from.id))) return ctx.answerCallbackQuery({ text: ALREADY, show_alert: true });
+    const fresh = await ctx.app.db.getOrderById(order.id);
     try {
-      await ctx.api.sendMessage(order.customer_telegram_id, COMPLETION_TEXT);
+      await ctx.api.sendMessage(order.customer_telegram_id, completionText(fresh));
     } catch (err: any) {
       console.error('❌ [Admin] Completion message failed for order #' + order.id + ':', err?.description ?? err?.message);
     }
     await ctx.answerCallbackQuery('✅ تحویل ثبت شد.');
     await markCard(ctx, '✅ تحویل شد');
-    const fresh = await ctx.app.db.getOrderById(order.id);
     if (fresh) await sendDeliveredNotice(ctx.app, fresh, { kind: 'manual_outside', actor: ctx.from.id, actorName: adminName(ctx) }, null, null);
     await askCost(ctx, order.id);
   });

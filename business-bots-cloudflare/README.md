@@ -334,7 +334,7 @@ npm run dev                      # سپس: curl "http://localhost:8787/__schedul
 
 ```
 wrangler.toml            تنظیمات Worker، دو دیتابیس D1، Cron
-migrations/store|monshi  ساخت جدول‌ها (اسکیمای قدیمی + نشست، صف اطلاعیه، app_state) و فیچرهای جدید (0002/0003؛ تأمین‌کننده: store/0003 و 0004؛ جشنواره: store/0005؛ عکس محصول: store/0006؛ قیمت زمان‌دار: store/0007؛ کلمه‌ی ایتا: store/0008؛ پیام بعد از پرداخت: store/0009)
+migrations/store|monshi  ساخت جدول‌ها (اسکیمای قدیمی + نشست، صف اطلاعیه، app_state) و فیچرهای جدید (0002/0003؛ تأمین‌کننده: store/0003 و 0004؛ جشنواره: store/0005؛ عکس محصول: store/0006؛ قیمت زمان‌دار: store/0007؛ کلمه‌ی ایتا: store/0008؛ پیام بعد از پرداخت: store/0009؛ پذیرش شرایط: store/0010)
 scripts/sqlite_to_d1.py  انتقال دیتای قدیمی به D1
 src/index.ts             webhook + scheduled
 src/setup.ts             /setup
