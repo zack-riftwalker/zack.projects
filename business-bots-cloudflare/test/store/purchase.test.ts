@@ -22,9 +22,10 @@ describe('store: /start', () => {
     expect(q(t.storeDb, 'SELECT * FROM customers')).toHaveLength(0);
     const sent = t.tg.of('sendMessage', ADMIN.id)[0];
     expect(sent.payload.text).toContain('سلام مدیر!');
-    // 7 rows: «🔌 API تأمین‌کننده» (S3), then «📦 سفارش‌های در حال انجام» on top
-    expect(sent.payload.reply_markup.keyboard).toHaveLength(7);
-    expect(sent.payload.reply_markup.keyboard[0]).toEqual([{ text: '📦 سفارش‌های در حال انجام' }]);
+    // the panel shows groups; each opens its own buttons
+    expect(sent.payload.reply_markup.keyboard.map((r: any[]) => r.map((b) => b.text))).toEqual([
+      ['📦 سفارش‌ها', '🛍 محصولات'], ['📊 گزارش فروش', '📢 اطلاعیه‌ها'], ['🎁 تخفیف و دعوت', '⚙️ تنظیمات'],
+    ]);
   });
 });
 

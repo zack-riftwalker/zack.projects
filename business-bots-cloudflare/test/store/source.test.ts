@@ -81,7 +81,7 @@ describe('source links: admin wizard', () => {
 
   it('the admin panel has the button', async () => {
     const t = makeTestEnv({ monshi: false });
-    await t.send('store', textUpdate(ADMIN, '/panel'));
+    await t.send('store', textUpdate(ADMIN, '🛍 محصولات'));
     const kb = t.tg.of('sendMessage', ADMIN.id).at(-1)!.payload.reply_markup.keyboard.flat().map((b: any) => b.text);
     expect(kb).toContain('🔗 لینک منبع');
   });

@@ -4,7 +4,7 @@ import type { StoreApp } from '../apps';
 import { D1SessionStorage } from '../lib/session';
 import { Stage } from '../lib/wizard';
 import { isAdminId } from './config';
-import { registerAdminPanelHandler, adminPanelKeyboard, ADMIN_PANEL_LABELS } from './handlers/adminPanel';
+import { registerAdminPanelHandler, adminPanelKeyboard, ADMIN_PANEL_LABELS, PANEL_WELCOME } from './handlers/adminPanel';
 import { announceWizard } from './handlers/announceWizard';
 import { customerProductsWizard, customerProductsDeactivateWizard } from './handlers/customerProducts';
 import { customerProductsEditWizard } from './handlers/customerProductsEdit';
@@ -103,7 +103,7 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
     // receipt decisions / manual delivery must work even while the admin is half-way through a wizard
     bypass: (ctx) => STAGE_BYPASS_RE.test(ctx.callbackQuery?.data ?? ''),
     // /start, /panel and the panel buttons leave the wizard instead of becoming its input (e.g. a product named "/start")
-    exit: (ctx) => /^\/(start|panel|products)(@\w+)?(\s|$)/.test(ctx.message?.text ?? '') || ADMIN_PANEL_LABELS.includes(ctx.message?.text ?? ''),
+    exit: (ctx) => /^\/(start|panel|products|orders)(@\w+)?(\s|$)/.test(ctx.message?.text ?? '') || ADMIN_PANEL_LABELS.includes(ctx.message?.text ?? ''),
   });
   bot.use(stage.middleware());
 
@@ -126,7 +126,7 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
         await ctx.reply(
           '👋 *سلام مدیر!*\n\n' +
           'به ربات فروشگاه خوش آمدید. 🎓\n\n' +
-          '📌 از دکمه‌های زیر برای مدیریت استفاده کنید.',
+          '📌 یک دسته را انتخاب کنید تا دکمه‌هایش باز شود.',
           { parse_mode: 'Markdown', ...adminPanelKeyboard() },
         );
         return;
@@ -174,7 +174,7 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
       ctx.session.supplierImport = null;
     }
     if (isAdmin(ctx.from?.id)) {
-      await ctx.reply('🎛 پنل مدیریت:', adminPanelKeyboard());
+      await ctx.reply(PANEL_WELCOME, adminPanelKeyboard());
       return;
     }
     await ensureUiV2(ctx);
