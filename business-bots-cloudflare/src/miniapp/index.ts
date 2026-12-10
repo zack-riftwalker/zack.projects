@@ -1,11 +1,13 @@
 /**
- * Routes of the Eitaa mini app under /miniapp (MINIAPP_PLAN.md §1): the JSON API and the static page from
- * Workers static assets (binding ASSETS, directory ./miniapp/public). Eitaa forbids redirects on the app URL, so
- * /miniapp and /miniapp/ both serve index.html directly.
+ * Routes of the Eitaa mini app under /miniapp (MINIAPP_PLAN.md §1): the JSON API and the static page. The files of
+ * miniapp/public are bundled into the Worker (assets.generated.ts, built by `npm run build:miniapp`), so no Workers
+ * static-assets upload is needed. Eitaa forbids redirects on the app URL, so /miniapp and /miniapp/ both serve
+ * index.html directly.
  */
 import type { Deps } from '../apps';
 import type { Env } from '../env';
 import { API_PREFIX, handleApi } from './api';
+import { MINIAPP_ASSETS, type MiniAppAsset } from './assets.generated';
 
 export const MINIAPP_PATH = '/miniapp';
 
@@ -25,30 +27,33 @@ export const CSP = [
 
 export const isMiniAppPath = (pathname: string): boolean => pathname === MINIAPP_PATH || pathname.startsWith(MINIAPP_PATH + '/');
 
-function cacheControlFor(path: string): string {
-  if (path === '/index.html') return 'no-cache';
-  if (/^\/(fonts|brand)\//.test(path)) return 'public, max-age=2592000';
-  return 'public, max-age=300';
+const decoded = new Map<string, Uint8Array>();
+
+/** A bundled file (decoded once per isolate); null = not part of the mini app. */
+function assetBody(path: string): { asset: MiniAppAsset; body: Uint8Array | string } | null {
+  const asset = Object.prototype.hasOwnProperty.call(MINIAPP_ASSETS, path) ? MINIAPP_ASSETS[path] : undefined;
+  if (!asset) return null;
+  if (!asset.b64) return { asset, body: asset.body };
+  let bytes = decoded.get(path);
+  if (!bytes) {
+    bytes = Uint8Array.from(atob(asset.body), (c) => c.charCodeAt(0));
+    decoded.set(path, bytes);
+  }
+  return { asset, body: bytes };
 }
 
-async function serveAsset(req: Request, env: Env, path: string): Promise<Response> {
-  if (!env.ASSETS || path.includes('..') || path.includes('//') || path.includes('\\')) return new Response('not found', { status: 404 });
-  const url = new URL(req.url);
-  url.pathname = path;
-  url.search = '';
-  const res = await env.ASSETS.fetch(new Request(url.toString(), { method: req.method === 'HEAD' ? 'HEAD' : 'GET', headers: req.headers }));
-  // a 3xx from the asset layer must never reach Eitaa (it refuses redirects): treat it as missing
-  if (res.status >= 300 && res.status < 400 && res.status !== 304) return new Response('not found', { status: 404 });
-  if (!res.ok && res.status !== 304) return new Response('not found', { status: 404 });
-  const out = new Response(res.body, res);
-  out.headers.set('Cache-Control', cacheControlFor(path));
-  out.headers.set('X-Content-Type-Options', 'nosniff');
+function serveAsset(req: Request, path: string): Response {
+  const found = assetBody(path);
+  if (!found) return new Response('not found', { status: 404 });
+  const { asset, body } = found;
+  const headers = new Headers({ 'Content-Type': asset.type, 'Cache-Control': asset.cache, ETag: asset.etag, 'X-Content-Type-Options': 'nosniff' });
   if (path === '/index.html') {
-    out.headers.set('Content-Type', 'text/html; charset=utf-8');
-    out.headers.set('Content-Security-Policy', CSP);
-    out.headers.set('Referrer-Policy', 'no-referrer');
+    headers.set('Content-Security-Policy', CSP);
+    headers.set('Referrer-Policy', 'no-referrer');
   }
-  return out;
+  const inm = req.headers.get('If-None-Match');
+  if (inm && inm.split(',').some((t) => t.trim().replace(/^W\//, '') === asset.etag)) return new Response(null, { status: 304, headers });
+  return new Response(req.method === 'HEAD' ? null : body, { status: 200, headers });
 }
 
 export async function handleMiniApp(req: Request, env: Env, ctx: ExecutionContext, deps: Deps): Promise<Response> {
@@ -56,6 +61,6 @@ export async function handleMiniApp(req: Request, env: Env, ctx: ExecutionContex
   if (url.pathname.startsWith(API_PREFIX)) return handleApi(req, env, ctx, deps);
   if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
   const rest = url.pathname.slice(MINIAPP_PATH.length);
-  if (rest === '' || rest === '/' || rest === '/index.html') return serveAsset(req, env, '/index.html');
-  return serveAsset(req, env, rest);
+  if (rest === '' || rest === '/' || rest === '/index.html') return serveAsset(req, '/index.html');
+  return serveAsset(req, rest);
 }

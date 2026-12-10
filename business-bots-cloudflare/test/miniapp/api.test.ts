@@ -20,23 +20,9 @@ const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0
 const waits: Promise<unknown>[] = [];
 const ctx: any = { waitUntil: (p: Promise<unknown>) => waits.push(p), passThroughOnException() {} };
 
-/** a fake static-assets binding reading miniapp/public */
-const ASSETS = {
-  async fetch(req: Request) {
-    const path = new URL(req.url).pathname;
-    try {
-      const body = readFileSync(join(__dirname, '../../miniapp/public', path));
-      return new Response(body, { headers: { 'Content-Type': path.endsWith('.html') ? 'text/html' : 'application/octet-stream', ETag: '"x"' } });
-    } catch {
-      return new Response('nope', { status: 404 });
-    }
-  },
-} as unknown as Fetcher;
-
 function env(opts: Parameters<typeof makeTestEnv>[0] & { token?: boolean } = {}): TestEnv {
   const t = makeTestEnv(opts);
   if (opts.token !== false) t.env.EITAA_APP_TOKEN = APP_TOKEN;
-  t.env.ASSETS = ASSETS;
   return t;
 }
 
@@ -109,18 +95,51 @@ describe('routes', () => {
     expect((await t.worker.fetch(new Request(BASE + '/miniapp/', { method: 'POST' }), t.env, ctx)).status).toBe(405);
   });
 
-  it('without the ASSETS binding the page is a 404, the rest of the Worker is unchanged', async () => {
+  it('every file of miniapp/public is served from the bundle, byte for byte, with its type, ETag and 304', async () => {
     const t = env();
-    delete t.env.ASSETS;
-    expect((await get(t, '/miniapp/')).status).toBe(404);
+    const font = await get(t, '/miniapp/fonts/Estedad-Bold.woff2');
+    expect(font.headers.get('Content-Type')).toBe('font/woff2');
+    expect(new Uint8Array(await font.arrayBuffer())).toEqual(new Uint8Array(readFileSync(join(__dirname, '../../miniapp/public/fonts/Estedad-Bold.woff2'))));
+    const logo = await get(t, '/miniapp/brand/logo.webp');
+    expect(logo.headers.get('Content-Type')).toBe('image/webp');
+    expect(logo.headers.get('Cache-Control')).toBe('public, max-age=2592000');
+    expect(new Uint8Array(await logo.arrayBuffer())).toEqual(new Uint8Array(readFileSync(join(__dirname, '../../miniapp/public/brand/logo.webp'))));
+    const js = await get(t, '/miniapp/js/app.js');
+    expect(js.headers.get('Content-Type')).toBe('text/javascript; charset=utf-8');
+    expect(await js.text()).toBe(readFileSync(join(__dirname, '../../miniapp/public/js/app.js'), 'utf8'));
+    const etag = js.headers.get('ETag')!;
+    expect(etag).toMatch(/^"[0-9a-f]{20}"$/);
+    const again = await get(t, '/miniapp/js/app.js', { 'If-None-Match': 'W/' + etag });
+    expect(again.status).toBe(304);
+    expect(await again.text()).toBe('');
+    expect((await get(t, '/miniapp/js/app.js', { 'If-None-Match': '"other"' })).status).toBe(200);
+    const head = await t.worker.fetch(new Request(BASE + '/miniapp/', { method: 'HEAD' }), t.env, ctx);
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe('');
+    expect((await get(t, '/miniapp/fonts/OFL.txt')).headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
+    expect((await get(t, '/miniapp/toString')).status).toBe(404);
+    expect((await get(t, '/miniapp/__proto__')).status).toBe(404);
+  });
+
+  it('the bundled module is up to date with miniapp/public (run `npm run build:miniapp`)', async () => {
+    // @ts-ignore — plain .mjs build script
+    const { renderAssetsModule } = await import('../../scripts/build-miniapp-assets.mjs');
+    const current = readFileSync(join(__dirname, '../../src/miniapp/assets.generated.ts'), 'utf8');
+    expect(current === renderAssetsModule(), 'src/miniapp/assets.generated.ts is stale: run `npm run build:miniapp`').toBe(true);
+  });
+
+  it('the rest of the Worker is unchanged; nothing outside /miniapp is served', async () => {
+    const t = env();
     expect(await (await get(t, '/health')).text()).toBe('ok');
-    expect((await get(t, '/')).status).toBe(404);
-    expect((await get(t, '/index.html')).status).toBe(404);
-    expect((await get(t, '/miniappx')).status).toBe(404);
+    for (const path of ['/', '/index.html', '/app.css', '/brand/logo.webp', '/miniappx', '/miniapp.css']) expect((await get(t, path)).status, path).toBe(404);
     // webhooks still require the secret, and still work with it
     expect((await t.worker.fetch(new Request(BASE + '/tg/store', { method: 'POST', body: '{}' }), t.env, ctx)).status).toBe(401);
     const ok = await t.worker.fetch(new Request(BASE + '/tg/store', { method: 'POST', body: '{"update_id":1}', headers: { 'X-Telegram-Bot-Api-Secret-Token': SECRET } }), t.env, ctx);
     expect(ok.status).toBe(200);
+  });
+
+  it('wrangler.toml has no [assets] block (static-assets upload is not available in the deploy environment)', () => {
+    expect(readFileSync(join(__dirname, '../../wrangler.toml'), 'utf8')).not.toMatch(/^\s*\[assets\]/m);
   });
 
   it('unknown API paths and methods are JSON 404s', async () => {

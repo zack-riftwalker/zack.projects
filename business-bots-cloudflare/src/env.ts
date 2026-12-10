@@ -14,8 +14,6 @@ export interface Env {
   EITAA_APP_TOKEN?: string;
   /** optional: the support account's Eitaa username (without @); otherwise read from the logged-in Eitaa account */
   EITAA_SUPPORT_USERNAME?: string;
-  /** static files of the mini app (wrangler.toml [assets]) */
-  ASSETS?: Fetcher;
 }
 
 export function parseIdList(raw: string | undefined): number[] {

@@ -34,12 +34,3 @@ class_name = "EitaaPoller"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["EitaaPoller"]
-
-# Eitaa mini app (MINIAPP_PLAN.md): static page under /miniapp/. Every request reaches the Worker first, which serves
-# /miniapp/* from these files (no redirects: Eitaa refuses them) and keeps /tg/*, /setup and /health as they are.
-[assets]
-directory = "./miniapp/public"
-binding = "ASSETS"
-run_worker_first = true
-html_handling = "none"
-not_found_handling = "none"
