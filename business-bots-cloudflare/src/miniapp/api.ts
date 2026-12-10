@@ -25,6 +25,8 @@ export const RECEIPTS_PER_DAY = 20;
 /** per IP (best effort, see rateLimit.ts) */
 export const IP_RECEIPTS_PER_HOUR = 20;
 export const IP_CHECKOUTS_PER_HOUR = 60;
+/** product photos fetched from Telegram (cache misses) per IP: each one is a getFile + a download on the store bot's token */
+export const IP_PHOTO_FETCHES_PER_HOUR = 100;
 /** how long a terms acceptance (checkout) stays usable for its receipt */
 const ACCEPT_MAX_AGE_MS = 24 * 3600 * 1000;
 const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
@@ -153,6 +155,17 @@ async function photo(req: Request, apps: Apps, ctx: ExecutionContext, id: number
   const p = await store.db.getCustomerProductById(id);
   if (!p || p.is_active !== 1 || !p.photo_file_id) return fail(404, MSG.notFound);
   const version = await photoVersion(p.photo_file_id);
+  const current = asked === version;
+  // a missing or made-up ?v= must not cost a Telegram download each time: serve the cached current version
+  if (cache && !current) {
+    const hit = await cache.match(keyFor(version)).catch(() => undefined);
+    if (hit) {
+      const out = new Response(hit.body, hit);
+      out.headers.set('Cache-Control', 'public, max-age=300');
+      return out;
+    }
+  }
+  if (!(await hitLimit('photo:' + clientIp(req), IP_PHOTO_FETCHES_PER_HOUR, 3600, apps.now().getTime()))) return fail(429, MSG.rateIp);
   let bytes: Uint8Array;
   try {
     const f = await store.api.getFile(p.photo_file_id);
@@ -168,7 +181,6 @@ async function photo(req: Request, apps: Apps, ctx: ExecutionContext, id: number
   }
   const type = sniffImage(bytes);
   if (!type || bytes.length > PHOTO_MAX_BYTES) return fail(404, MSG.notFound);
-  const current = asked === version;
   const res = new Response(bytes, {
     headers: {
       'Content-Type': type, 'X-Content-Type-Options': 'nosniff',
@@ -176,8 +188,39 @@ async function photo(req: Request, apps: Apps, ctx: ExecutionContext, id: number
       'Cache-Control': current ? 'public, max-age=31536000, immutable' : 'public, max-age=300',
     },
   });
-  if (cache && current) ctx.waitUntil(cache.put(keyFor(version), res.clone()).catch(() => undefined));
+  if (cache) {
+    // always stored under the current version's key (immutable), whatever ?v= was asked
+    const stored = current ? res.clone() : new Response(bytes, { headers: { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=31536000, immutable' } });
+    ctx.waitUntil(cache.put(keyFor(version), stored).catch(() => undefined));
+  }
   return res;
+}
+
+// ─── request bodies ──────────────────────────────────────────────────────────
+
+/**
+ * The request body, read up to `cap` bytes; null when it is larger. Content-Length alone can't be trusted (a chunked
+ * upload has none), and req.formData() would buffer whatever arrives — up to the platform's request limit.
+ */
+export async function readBodyCapped(req: Request, cap: number): Promise<Uint8Array | null> {
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.byteLength; }
+  return out;
 }
 
 // ─── signed actions ──────────────────────────────────────────────────────────
@@ -263,7 +306,9 @@ async function receipt(req: Request, apps: Apps): Promise<Response> {
 
   let form: FormData;
   try {
-    form = await req.formData();
+    const body = await readBodyCapped(req, MAX_RECEIPT_BYTES + 64 * 1024);
+    if (!body) return fail(413, MSG.tooBig);
+    form = await new Response(body, { headers: { 'Content-Type': req.headers.get('Content-Type') ?? '' } }).formData();
   } catch {
     return fail(400, MSG.badRequest);
   }

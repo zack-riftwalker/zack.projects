@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { makeTestEnv, OWNER, SECRET, type TestEnv } from '../helpers/env';
 import { one, q, seedCard, seedProduct } from '../helpers/seed';
 import { eUser, fakeEitaa } from '../helpers/fakeEitaa';
 import { signInitData } from '../../src/miniapp/initData';
 import { loadEitaaProducts, menuNumberOf } from '../../src/monshi/eitaa/menu';
-import { photoVersion, RECEIPTS_PER_HOUR, signAcceptance } from '../../src/miniapp/api';
+import { IP_PHOTO_FETCHES_PER_HOUR, MAX_RECEIPT_BYTES, photoVersion, RECEIPTS_PER_HOUR, signAcceptance } from '../../src/miniapp/api';
 import { resetRateLimits } from '../../src/miniapp/rateLimit';
 import { refreshSupportUsername, SUPPORT_STATE_KEY } from '../../src/miniapp/support';
 import { CSP } from '../../src/miniapp';
@@ -251,6 +251,51 @@ describe('GET /miniapp/api/photo/:id', () => {
   });
 });
 
+describe('GET /miniapp/api/photo/:id — cost control', () => {
+  afterEach(() => { delete (globalThis as any).caches; });
+
+  it('a made-up ?v= is served from the cached current version: no second Telegram download', async () => {
+    const store = new Map<string, Response>();
+    (globalThis as any).caches = {
+      default: {
+        async match(k: string) { return store.get(k)?.clone(); },
+        async put(k: string, r: Response) { store.set(k, r); },
+      },
+    };
+    const fetched: string[] = [];
+    const t = env({ fetch: (async (input: any) => { fetched.push(String(input)); return new Response(JPEG); }) as typeof fetch });
+    seedCatalog(t);
+    const id = one(t.storeDb, "SELECT id FROM customer_products WHERE photo_file_id = 'PHOTO-1'").id;
+    // the first request has a bogus version: fetched once, stored under the current version's key
+    const r1 = await get(t, `/miniapp/api/photo/${id}?v=bogus${Date.now()}`);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get('Cache-Control')).toBe('public, max-age=300');
+    await Promise.all(waits);
+    for (const v of ['000000000000', 'x', '']) {
+      const r = await get(t, `/miniapp/api/photo/${id}?v=${v}`);
+      expect(r.status).toBe(200);
+      expect(r.headers.get('Cache-Control')).toBe('public, max-age=300');
+      expect(new Uint8Array(await r.arrayBuffer())).toEqual(JPEG);
+    }
+    const cur = await get(t, `/miniapp/api/photo/${id}?v=${await photoVersion('PHOTO-1')}`);
+    expect(cur.headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable');
+    expect(fetched).toHaveLength(1);
+    expect(t.tg.of('getFile')).toHaveLength(1);
+  });
+
+  it('Telegram fetches are limited per IP (cache misses only)', async () => {
+    const t = env({ fetch: (async () => new Response(JPEG)) as typeof fetch });
+    seedCatalog(t);
+    const id = one(t.storeDb, "SELECT id FROM customer_products WHERE photo_file_id = 'PHOTO-1'").id;
+    const hit = (ip: string) => get(t, `/miniapp/api/photo/${id}?v=r${Math.random()}`, { 'CF-Connecting-IP': ip });
+    for (let i = 0; i < IP_PHOTO_FETCHES_PER_HOUR; i++) expect((await hit('5.5.5.5')).status).toBe(200);
+    const r = await hit('5.5.5.5');
+    expect(r.status).toBe(429);
+    expect(t.tg.of('getFile')).toHaveLength(IP_PHOTO_FETCHES_PER_HOUR);
+    expect((await hit('6.6.6.6')).status).toBe(200);
+  });
+});
+
 describe('POST /miniapp/api/checkout', () => {
   it('503 without the app token, 401 on bad initData', async () => {
     const off = env({ token: false });
@@ -391,6 +436,44 @@ describe('POST /miniapp/api/receipt', () => {
     expect((await receipt(t, { productId: id, acceptToken: token, bytes: PNG, type: 'application/octet-stream' })).status).toBe(200);
     const webp = new Uint8Array([...new TextEncoder().encode('RIFF'), 1, 0, 0, 0, ...new TextEncoder().encode('WEBPVP8 ')]);
     expect((await receipt(t, { productId: id, acceptToken: token, bytes: webp })).status).toBe(200);
+  });
+
+  it('a body larger than 5 MB is refused while streaming, even without Content-Length (chunked upload)', async () => {
+    const { t, id, token } = await ready();
+    const form = new FormData();
+    form.append('productId', String(id));
+    form.append('acceptToken', token);
+    const big = new Uint8Array(MAX_RECEIPT_BYTES * 3);
+    big.set(JPEG);
+    form.append('photo', new File([big], 'r.jpg', { type: 'image/jpeg' }));
+    const encoded = new Response(form);
+    const ct = encoded.headers.get('Content-Type')!;
+    const all = new Uint8Array(await encoded.arrayBuffer());
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (pulled >= all.length) return c.close();
+        c.enqueue(all.subarray(pulled, pulled + 256 * 1024));
+        pulled += 256 * 1024;
+      },
+    });
+    const req = new Request(BASE + '/miniapp/api/receipt', {
+      method: 'POST', body: stream, duplex: 'half',
+      headers: { 'Content-Type': ct, 'X-Eitaa-Init-Data': await initData(), 'CF-Connecting-IP': '2.2.2.2' },
+    } as RequestInit);
+    expect(req.headers.get('Content-Length')).toBeNull();
+    const r = await t.worker.fetch(req, t.env, ctx);
+    expect(r.status).toBe(413);
+    // stopped soon after the cap, not after the whole body
+    expect(pulled).toBeLessThan(MAX_RECEIPT_BYTES * 2);
+    expect(t.tg.of('sendPhoto')).toHaveLength(0);
+    // a normal-size streamed upload still works
+    const ok = new Response(await (async () => { const f = new FormData(); f.append('productId', String(id)); f.append('acceptToken', token); f.append('photo', new File([JPEG], 'r.jpg')); return f; })());
+    const okReq = new Request(BASE + '/miniapp/api/receipt', {
+      method: 'POST', body: ok.body, duplex: 'half',
+      headers: { 'Content-Type': ok.headers.get('Content-Type')!, 'X-Eitaa-Init-Data': await initData(), 'CF-Connecting-IP': '2.2.2.2' },
+    } as RequestInit);
+    expect((await t.worker.fetch(okReq, t.env, ctx)).status).toBe(200);
   });
 
   it('rate limit: 5 receipts per Eitaa user per hour (counted in MONSHI_DB, so a new IP does not reset it)', async () => {

@@ -136,25 +136,41 @@ function back() {
   if (S.stack.length > 1) { E.haptic.select(); history.back(); }
 }
 
+// popstates caused by resetStack's history.go(): not the user's back key, so not a navigation.
+// (A counter, not a capture listener + stopImmediatePropagation: on window, listeners run in registration order.)
+let skipPops = 0;
 window.addEventListener('popstate', () => {
+  if (skipPops > 0) {
+    skipPops--;
+    if (!skipPops) history.replaceState({ depth: S.stack.length }, '');
+    return;
+  }
   if (S.stack.length > 1) {
     S.stack.pop();
     render(true);
   }
 });
 
-/** goes back to home in one step (after a receipt) */
-function home() {
-  const n = S.stack.length - 1;
-  S.stack = [{ v: 'home' }];
+/**
+ * Replaces the whole navigation with `stack` in one step, keeping the browser history the same length as the stack:
+ * extra entries are dropped (their popstate is swallowed), missing ones pushed. Otherwise stale entries stay behind and
+ * Android's back key needs extra presses that do nothing.
+ */
+function resetStack(stack, isBack) {
+  const n = S.stack.length - stack.length;
+  S.stack = stack;
   if (n > 0) {
-    // drop our history entries without re-rendering each one
-    const handler = (e) => e.stopImmediatePropagation();
-    window.addEventListener('popstate', handler, { capture: true, once: true });
+    skipPops++;
     history.go(-n);
+  } else {
+    for (let i = n; i < 0; i++) history.pushState({ depth: stack.length + i + 1 }, '');
+    history.replaceState({ depth: stack.length }, '');
   }
-  render(true);
+  render(isBack);
 }
+
+/** goes back to home in one step (after a receipt) */
+const home = () => resetStack([{ v: 'home' }], true);
 
 function render(isBack) {
   const c = current();
@@ -420,7 +436,8 @@ function viewPay({ id }) {
 bind.pay = ({ id }) => {
   const p = productById(id);
   const co = S.checkout;
-  if (!p || !co) return bind.chat?.({ id });
+  // viewPay fell back to the chat path (no checkout for this product): nothing of the pay view to bind
+  if (!p || !co || co.product.id !== p.id) return;
   const card = document.getElementById('card');
   card?.addEventListener('click', async () => {
     const ok = await copyText(toLatin(co.card.number).replace(/\D/g, ''));
@@ -517,9 +534,7 @@ function sendReceipt(p) {
     if (S.upload?.url) URL.revokeObjectURL(S.upload.url);
     S.upload = null;
     S.checkout = null;
-    S.stack = [{ v: 'home' }, { v: 'done', id: p.id }];
-    history.replaceState({ depth: 2 }, '');
-    render(false);
+    resetStack([{ v: 'home' }, { v: 'done', id: p.id }], false);
   };
   xhr.onerror = () => fail(navigator.onLine === false ? 'اتصال اینترنت قطع است؛ پس از وصل شدن دوباره بفرستید.' : 'ارسال رسید ناموفق بود؛ دوباره تلاش کنید.');
   xhr.ontimeout = () => fail('ارسال بیش از حد طول کشید؛ دوباره تلاش کنید.');
