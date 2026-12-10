@@ -107,6 +107,33 @@ if (!lite && chromium) root.classList.add('refract');
 // nothing animates while the app is in the background
 document.addEventListener('visibilitychange', () => root.classList.toggle('paused', document.hidden));
 
+/**
+ * Background motion, made cheap. The aurora / wave drift is slow (a few px per second), but run at 60 fps it changes the
+ * backdrop of every glass surface each frame, so the GPU re-blurs (and re-lenses) all of them all the time — that is
+ * what made scrolling stutter and the background trail behind the page. The very same CSS animations are instead
+ * sampled ~12 times a second (steps well under a pixel: the look and the motion are unchanged) and held while the page
+ * or the sheet is scrolling, so a scroll only moves the glass, it does not also redraw the background.
+ */
+function driveBackground() {
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !document.getAnimations) return;
+  const anims = document.getAnimations().filter((a) => a.effect?.target?.closest?.('.bg'));
+  if (!anims.length) return;
+  const base = anims.map((a) => { a.pause(); return Number(a.currentTime) || 0; });
+  let elapsed = 0, last = performance.now(), lastScroll = -1e9, queued = false;
+  addEventListener('scroll', () => { lastScroll = performance.now(); }, { passive: true, capture: true });
+  const apply = () => { queued = false; anims.forEach((a, i) => { a.currentTime = base[i] + elapsed; }); };
+  setInterval(() => {
+    const now = performance.now();
+    const dt = Math.min(now - last, 250);
+    last = now;
+    // hidden app (html.paused) or a scroll in progress: hold the frame; time spent there is skipped, so no jump after
+    if (root.classList.contains('paused') || now - lastScroll < 180) return;
+    elapsed += dt;
+    if (!queued) { queued = true; requestAnimationFrame(apply); }
+  }, 83);
+}
+driveBackground();
+
 // ─── state & navigation ────────────────────────────────────────────────────
 const S = {
   catalog: null,
@@ -301,11 +328,12 @@ function cardHtml(p) {
   const price = p.available
     ? `<span class="price">${fa(p.price)}<small>تومان</small></span>${p.compareAt ? `<span class="was">${fa(p.compareAt)}</span><span class="badge sale">٪${fa(p.discount)} تخفیف</span>` : ''}`
     : '<span class="badge off">ناموجود</span>';
-  return `<button class="card glass lens press${p.available ? '' : ' off'}" data-product="${p.id}" aria-label="${esc(p.name)}">
+  // the wrapper carries the card's outer shadow (see .card-wrap in app.css)
+  return `<div class="card-wrap${p.available ? '' : ' off'}"><button class="card glass lens press${p.available ? '' : ' off'}" data-product="${p.id}" aria-label="${esc(p.name)}">
     ${tileHtml(p)}
     <span class="body"><span class="name">${esc(p.name)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}<span class="price-row">${price}</span></span>
     ${ICON.chev}
-  </button>`;
+  </button></div>`;
 }
 
 function listHtml() {
@@ -709,7 +737,9 @@ document.addEventListener('click', (e) => {
 
 // press feedback: spring scale + a highlight under the finger
 let pressed = null;
-const release = () => { pressed?.classList.remove('pressing'); pressed = null; };
+/** a product card scales together with its shadow wrapper (.card-wrap), so the wrapper takes the press too */
+const pressTargets = (el) => (el.parentElement?.classList.contains('card-wrap') ? [el, el.parentElement] : [el]);
+const release = () => { if (pressed) for (const t of pressTargets(pressed)) t.classList.remove('pressing'); pressed = null; };
 document.addEventListener('pointerdown', (e) => {
   const el = e.target.closest('.press');
   if (!el || el.disabled) return;
@@ -718,7 +748,7 @@ document.addEventListener('pointerdown', (e) => {
   el.style.setProperty('--py', (e.clientY - r.top) + 'px');
   release();
   pressed = el;
-  el.classList.add('pressing');
+  for (const t of pressTargets(el)) t.classList.add('pressing');
 }, { passive: true });
 for (const ev of ['pointerup', 'pointercancel', 'pointerleave', 'scroll']) window.addEventListener(ev, release, { passive: true, capture: ev === 'scroll' });
 window.addEventListener('resize', () => movePill(true));

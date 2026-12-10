@@ -75,7 +75,12 @@ img { display: block; max-width: 100%; }
 .defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 
 /* ─── background: aurora + wave ─────────────────────────────────────────── */
-.bg { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; background: var(--page); }
+/* One fixed, self-contained compositor layer (translateZ + contain: strict) that the compositor keeps pinned while the
+   page scrolls, on any Chromium version; sized to the large viewport so a toolbar / WebView resize never re-lays it out. */
+.bg {
+  position: fixed; top: 0; left: 0; right: 0; height: 100vh; height: 100lvh; z-index: -1; pointer-events: none; overflow: hidden;
+  background: var(--page); transform: translateZ(0); contain: strict;
+}
 .aurora i {
   position: absolute; display: block; border-radius: 50%; will-change: transform;
   /* soft falloff baked into the gradient: no filter: blur() needed */
@@ -260,6 +265,17 @@ html[data-theme="light"] .card .price { text-shadow: none; }
 .card .chev { width: 18px; height: 18px; color: var(--text-3); flex: none; transform: scaleX(-1); }
 .card .num { position: absolute; top: 8px; inset-inline-end: 12px; font-size: 11px; color: var(--text-3); opacity: .8; }
 .card.off { opacity: .6; }
+/* A product card's outer shadow is drawn by a plain wrapper right behind it, not by the glass card itself: same look and
+   paint order, but the card's backdrop-filter surface stays the size of the card, so the per-frame re-blur while
+   scrolling covers far fewer pixels. The shadow scales with the card's press spring and fades with .off, like before. */
+.card-wrap { position: relative; border-radius: var(--r-24); }
+.card-wrap::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; box-shadow: var(--g-shadow); pointer-events: none;
+  transition: transform .45s var(--spring);
+}
+.card-wrap.off::before { opacity: .6; }
+.card-wrap.pressing::before { transform: scale(.965); transition-duration: .18s; }
+.card-wrap > .card { box-shadow: var(--g-inner); }
 .card.off .tile { filter: grayscale(.85); }
 
 .badge { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: var(--r-pill); font-size: 11.5px; font-weight: 700; line-height: 1; white-space: nowrap; }
