@@ -26,34 +26,21 @@ const ICON = {
   theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
 };
 
-function initials(name) {
-  const latin = name.match(/[A-Za-z][A-Za-z0-9+]*/g);
-  if (latin) return latin.slice(0, 2).map((w) => w[0]).join('').toUpperCase();
-  return name.trim().slice(0, 1);
+/** The product's picture: its photo when it has one, else its brand icon on a glass tile (the store logo for «سایر»). */
+function tileHtml(p, cls = '') {
+  if (p.photo) return `<div class="thumb ${cls}"><img src="${esc(p.photo)}" alt="" loading="lazy" decoding="async" data-brand="${esc(p.brand || 'other')}" data-icon="${esc(p.icon || '')}"></div>`;
+  return brandTile(p.brand, p.icon, cls);
 }
+const brandTile = (brand, icon, cls = '') => icon
+  ? `<div class="tile b-${esc(brand || 'other')} ${cls}" aria-hidden="true"><img src="${esc(icon)}" alt=""></div>`
+  : `<div class="tile mark b-other ${cls}" aria-hidden="true"><img src="/miniapp/brand/logo.webp" alt=""></div>`;
 
-/** Latin names get their initials; others the brand mark */
-const phInner = (name) => {
-  const i = initials(name);
-  return /^[A-Z0-9+]+$/.test(i) ? `<span>${esc(i)}</span>` : '<img class="mk" src="/miniapp/brand/logo.webp" alt="">';
-};
-
-function thumbHtml(p, cls) {
-  const mark = /^[A-Z0-9+]+$/.test(initials(p.name)) ? '' : ' mark';
-  if (p.photo) return `<div class="${cls} has-img"><img src="${esc(p.photo)}" alt="" loading="lazy" decoding="async" data-ph="${esc(p.name)}"></div>`;
-  return `<div class="${cls} ph${mark}" aria-hidden="true">${phInner(p.name)}</div>`;
-}
-
-// a product photo that fails to load turns into the branded placeholder
+// a product photo that fails to load turns into its brand tile
 document.addEventListener('error', (e) => {
   const img = e.target;
-  if (!(img instanceof HTMLImageElement) || !img.dataset.ph) return;
+  if (!(img instanceof HTMLImageElement) || !img.dataset.brand) return;
   const box = img.parentElement;
-  const name = img.dataset.ph;
-  box.classList.remove('has-img');
-  box.classList.add('ph');
-  if (!/^[A-Z0-9+]+$/.test(initials(name))) box.classList.add('mark');
-  box.innerHTML = phInner(name);
+  box.outerHTML = brandTile(img.dataset.brand, img.dataset.icon || null);
 }, true);
 
 let toastTimer;
@@ -109,9 +96,16 @@ function applyTheme() {
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', bg);
   E.setColors({ header: bg, background: bg });
 }
-const lite = (navigator.deviceMemory && navigator.deviceMemory <= 2) || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) ||
-  window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || new URLSearchParams(location.search).has('lite');
+// glass quality: ?glass=full|lite forces it; otherwise lite only on ≤ 2 GB devices or with «reduce motion»
+const glassParam = new URLSearchParams(location.search).get('glass');
+const lite = glassParam === 'lite' || (glassParam !== 'full' && (
+  (navigator.deviceMemory && navigator.deviceMemory <= 2) || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches));
 if (lite) root.classList.add('lite');
+// the SVG lens in backdrop-filter is Chromium-only (Eitaa's WebView is Chromium); others keep the blur-only glass
+const chromium = /Chrome\/\d+/.test(navigator.userAgent) && !/Edg\/|OPR\//.test(navigator.userAgent) || !!navigator.userAgentData?.brands?.some((b) => /Chromium/.test(b.brand));
+if (!lite && chromium) root.classList.add('refract');
+// nothing animates while the app is in the background
+document.addEventListener('visibilitychange', () => root.classList.toggle('paused', document.hidden));
 
 // ─── state & navigation ────────────────────────────────────────────────────
 const S = {
@@ -172,31 +166,81 @@ function resetStack(stack, isBack) {
 /** goes back to home in one step (after a receipt) */
 const home = () => resetStack([{ v: 'home' }], true);
 
+const $sheet = document.getElementById('sheet-root');
+
 function render(isBack) {
   const c = current();
   if (S.stack.length > 1) E.backButton.show(back);
   else E.backButton.hide();
   E.confirmClose(c.v === 'pay' && !!S.upload);
-  const views = { home: viewHome, product: viewProduct, pay: viewPay, chat: viewChat, done: viewDone };
+  if (c.v === 'product') {
+    // the product opens as a bottom sheet over the store
+    if ($app.dataset.view !== 'home') renderMain({ v: 'home' }, true);
+    openSheet(c);
+    return;
+  }
+  closeSheet();
+  renderMain(c, isBack);
+}
+
+function renderMain(c, isBack) {
+  const views = { home: viewHome, pay: viewPay, chat: viewChat, done: viewDone };
   const html = (views[c.v] ?? viewHome)(c);
+  $app.dataset.view = c.v;
   $app.innerHTML = `<div class="view${isBack ? ' back' : ''}">${html}</div>`;
   bind[c.v]?.(c);
   window.scrollTo(0, c.v === 'home' && isBack ? (S.homeScroll ?? 0) : 0);
 }
 
+function openSheet(c) {
+  root.classList.add('sheet-open');
+  $sheet.innerHTML = `<div class="sheet-wrap"><div class="scrim" data-act="back"></div>
+    <section class="sheet glass" role="dialog" aria-modal="true" aria-label="جزئیات محصول"><div class="grab" aria-hidden="true"></div>
+    <div class="sheet-body">${viewProduct(c)}</div></section></div>`;
+  bind.product(c);
+  dragToClose($sheet.querySelector('.sheet'));
+}
+
+function closeSheet() {
+  const wrap = $sheet.firstElementChild;
+  root.classList.remove('sheet-open');
+  if (!wrap || wrap.classList.contains('closing')) return;
+  wrap.classList.add('closing');
+  wrap.querySelector('.sheet')?.classList.add('closing');
+  setTimeout(() => { if (wrap.parentNode === $sheet) wrap.remove(); }, 300);
+}
+
+/** pull the sheet down by its handle: past 110 px it closes (back), otherwise it springs back */
+function dragToClose(sheet) {
+  const grab = sheet?.querySelector('.grab');
+  if (!grab) return;
+  let y0 = null;
+  grab.addEventListener('pointerdown', (e) => { y0 = e.clientY; grab.setPointerCapture(e.pointerId); sheet.style.animation = 'none'; sheet.style.transition = 'none'; });
+  grab.addEventListener('pointermove', (e) => { if (y0 !== null) sheet.style.transform = `translate3d(0, ${Math.max(0, e.clientY - y0)}px, 0)`; });
+  const end = (e) => {
+    if (y0 === null) return;
+    const dy = e.clientY - y0;
+    y0 = null;
+    sheet.style.transition = 'transform .5s cubic-bezier(.34,1.56,.64,1)';
+    if (dy > 110) { sheet.style.transform = 'translate3d(0, 105%, 0)'; back(); } else sheet.style.transform = '';
+  };
+  grab.addEventListener('pointerup', end);
+  grab.addEventListener('pointercancel', end);
+}
+
 // ─── header ────────────────────────────────────────────────────────────────
 function topbar() {
-  return `<header class="topbar glass">
+  return `<header class="topbar glass lens">
     <img class="logo" src="/miniapp/brand/logo.webp" alt="" width="40" height="40">
     <div class="brand"><b>${esc(S.catalog?.store || 'مای آکادمی')}</b><small>فروشگاه اشتراک‌های هوش مصنوعی</small></div>
     <span class="spacer"></span>
-    <button class="icon-btn" data-act="refresh" aria-label="تازه کردن فهرست">${ICON.refresh}</button>
+    <button class="icon-btn glass press" data-act="refresh" aria-label="تازه کردن فهرست">${ICON.refresh}</button>
   </header>`;
 }
 
 // ─── home ──────────────────────────────────────────────────────────────────
 function skeleton() {
-  const card = `<div class="card glass skeleton"><div class="thumb sk"></div><div class="body"><div class="sk sk-line" style="width:70%"></div><div class="sk sk-line" style="width:40%"></div><div class="sk sk-line" style="width:30%"></div></div></div>`;
+  const card = `<div class="card glass skeleton"><div class="sk tile-sk"></div><div class="body"><div class="sk sk-line" style="width:70%"></div><div class="sk sk-line" style="width:40%"></div><div class="sk sk-line" style="width:30%"></div></div></div>`;
   return `<div class="list">${card.repeat(5)}</div>`;
 }
 
@@ -208,37 +252,46 @@ function greeting() {
 
 function viewHome() {
   const c = S.catalog;
-  const hero = `<section class="hero glass sheen">
+  const hero = `<section class="hero glass lens">
       <h1>${greeting()}</h1>
       <p>اشتراک موردنظرتان را انتخاب کنید؛ پرداخت کارت‌به‌کارت و تحویل سریع.</p>
-      <label class="search"><span class="sr">جستجو</span>${ICON.search}
+      <label class="search glass"><span class="sr">جستجو</span>${ICON.search}
         <input id="q" type="search" inputmode="search" autocomplete="off" placeholder="جستجو در محصولات…" value="${esc(S.query)}" enterkeyhint="search">
       </label>
     </section>`;
   if (S.loadError) {
     return topbar() + hero + `<section class="state glass"><div class="art bad">⚠️</div><h2>فهرست محصولات بارگذاری نشد</h2>
-      <p>${esc(S.loadError)}</p><button class="btn blue" data-act="reload">${ICON.refresh} تلاش دوباره</button></section>`;
+      <p>${esc(S.loadError)}</p><button class="btn blue press" data-act="reload">${ICON.refresh}<span>تلاش دوباره</span></button></section>`;
   }
   if (!c) return topbar() + hero + skeleton();
 
   const sale = c.products.some((p) => p.available && p.compareAt);
-  const chips = [{ id: 'all', name: 'همه', n: c.products.length }]
+  const cats = categories();
+  const chips = [{ id: 'all', name: 'همه', n: c.products.length, html: '<span class="ci tile b-other"><img src="/miniapp/brand/logo.webp" alt="" style="width:100%;height:100%;border-radius:7px"></span>' }]
     .concat(sale ? [{ id: 'sale', name: '🔥 تخفیف‌دار' }] : [])
-    .concat(c.groups.map((g) => ({ id: 'g' + g.id, name: g.name, n: c.products.filter((p) => p.group === g.id).length })));
-  const chipHtml = chips.length > 1 ? `<nav class="chips" aria-label="دسته‌بندی">${chips.map((ch) =>
-    `<button class="chip" data-chip="${ch.id}" aria-pressed="${S.filter === ch.id}">${esc(ch.name)}${ch.n ? `<span class="n">${fa(ch.n)}</span>` : ''}</button>`).join('')}</nav>` : '';
+    .concat(cats.length > 1 ? cats.map((k) => ({ id: k.id, name: k.name, n: k.count, html: k.icon ? `<span class="ci tile b-${esc(k.brand)}"><img src="${esc(k.icon)}" alt=""></span>` : '' })) : []);
+  const chipHtml = chips.length > 1 ? `<div class="chips-wrap"><nav class="chips glass lens" aria-label="دسته‌بندی"><span class="pill" aria-hidden="true"></span>${chips.map((ch) =>
+    `<button class="chip" data-chip="${ch.id}" aria-pressed="${S.filter === ch.id}">${ch.html ?? ''}${esc(ch.name)}${ch.n ? `<span class="n">${fa(ch.n)}</span>` : ''}</button>`).join('')}</nav></div>` : '';
   return topbar() + hero + chipHtml + `<div id="list">${listHtml()}</div>` + footer();
 }
+
+/** catalog categories (brand or store group); older API responses without them fall back to the store groups */
+function categories() {
+  const c = S.catalog;
+  if (c.categories) return c.categories;
+  return c.groups.map((g) => ({ id: 'g' + g.id, name: g.name, brand: 'other', icon: null, count: c.products.filter((p) => p.group === g.id).length }));
+}
+const catOf = (p) => p.cat ?? (p.group != null ? 'g' + p.group : 'b-other');
 
 function filtered() {
   const c = S.catalog;
   let list = c.products;
   if (S.filter === 'sale') list = list.filter((p) => p.available && p.compareAt);
-  else if (S.filter.startsWith('g')) list = list.filter((p) => p.group === Number(S.filter.slice(1)));
+  else if (S.filter !== 'all') list = list.filter((p) => catOf(p) === S.filter);
   const q = norm(S.query);
   if (q) {
-    const groupName = (p) => c.groups.find((g) => g.id === p.group)?.name ?? '';
-    list = list.filter((p) => norm(p.name + ' ' + (p.option ?? '') + ' ' + groupName(p)).includes(q));
+    const catName = (p) => categories().find((k) => k.id === catOf(p))?.name ?? '';
+    list = list.filter((p) => norm(p.name + ' ' + (p.option ?? '') + ' ' + catName(p)).includes(q));
   }
   return list;
 }
@@ -248,8 +301,8 @@ function cardHtml(p) {
   const price = p.available
     ? `<span class="price">${fa(p.price)}<small>تومان</small></span>${p.compareAt ? `<span class="was">${fa(p.compareAt)}</span><span class="badge sale">٪${fa(p.discount)} تخفیف</span>` : ''}`
     : '<span class="badge off">ناموجود</span>';
-  return `<button class="card glass${p.available ? '' : ' off'}" data-product="${p.id}" aria-label="${esc(p.name)}">
-    ${thumbHtml(p, 'thumb')}
+  return `<button class="card glass lens press${p.available ? '' : ' off'}" data-product="${p.id}" aria-label="${esc(p.name)}">
+    ${tileHtml(p)}
     <span class="body"><span class="name">${esc(p.name)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}<span class="price-row">${price}</span></span>
     ${ICON.chev}
   </button>`;
@@ -263,22 +316,17 @@ function listHtml() {
   const list = filtered();
   if (!list.length) {
     return `<section class="state glass"><div class="art blue">🔎</div><h2>چیزی پیدا نشد</h2><p>عبارت دیگری را امتحان کنید.</p>
-      <button class="btn ghost" data-act="clear">نمایش همه‌ی محصولات</button></section>`;
+      <button class="btn ghost glass press" data-act="clear">نمایش همه‌ی محصولات</button></section>`;
   }
-  let out = '';
-  let lastGroup;
-  let open = false;
-  for (const p of list) {
-    if (p.group !== lastGroup) {
-      if (open) out += '</div>';
-      const g = c.groups.find((x) => x.id === p.group);
-      out += (g && S.filter === 'all' ? `<h2 class="section-title">${esc(g.name)}</h2>` : (open ? '<div style="height:12px"></div>' : '')) + '<div class="list">';
-      open = true;
-      lastGroup = p.group;
-    }
-    out += cardHtml(p);
-  }
-  return out + (open ? '</div>' : '');
+  // one section per category, in category order (products keep catalog order inside it)
+  const cats = categories();
+  const known = new Set(cats.map((k) => k.id));
+  const sections = cats.map((k) => ({ k, items: list.filter((p) => catOf(p) === k.id) }))
+    .concat([{ k: { id: '?', name: 'سایر', brand: 'other', icon: null }, items: list.filter((p) => !known.has(catOf(p))) }])
+    .filter((x) => x.items.length);
+  const head = sections.length > 1 || S.filter !== 'sale';
+  return sections.map(({ k, items }) => `${head ? `<h2 class="sec">${brandTile(k.brand, k.icon)}<span>${esc(k.name)}</span><span class="cnt glass">${fa(items.length)} محصول</span></h2>` : ''}
+    <div class="list">${items.map(cardHtml).join('')}</div>`).join('');
 }
 
 function footer() {
@@ -287,7 +335,22 @@ function footer() {
 }
 
 const bind = {};
+/** moves the glass «selected» pill under the active chip (spring); `instant` on first paint */
+function movePill(instant) {
+  const nav = document.querySelector('.chips');
+  const pill = nav?.querySelector('.pill');
+  const on = nav?.querySelector('.chip[aria-pressed="true"]');
+  if (!pill || !on) return;
+  pill.classList.toggle('noanim', !!instant);
+  pill.style.width = on.offsetWidth + 'px';
+  pill.style.transform = `translateX(${on.offsetLeft - 5}px)`;
+  pill.style.left = '5px';
+  if (instant) requestAnimationFrame(() => pill.classList.remove('noanim'));
+}
+
 bind.home = () => {
+  movePill(true);
+  document.fonts?.ready.then(() => movePill(true));
   const q = document.getElementById('q');
   q?.addEventListener('input', () => {
     S.query = q.value;
@@ -300,13 +363,14 @@ bind.home = () => {
 // ─── product ───────────────────────────────────────────────────────────────
 function viewProduct({ id }) {
   const p = productById(id);
-  if (!p) return topbar() + `<section class="state glass"><div class="art bad">🔎</div><h2>این محصول پیدا نشد</h2><p>ممکن است حذف شده باشد.</p><button class="btn ghost" data-act="home">بازگشت به فروشگاه</button></section>`;
+  if (!p) return `<section class="state glass"><div class="art bad">🔎</div><h2>این محصول پیدا نشد</h2><p>ممکن است حذف شده باشد.</p><button class="btn ghost glass press" data-act="home">بازگشت به فروشگاه</button></section>`;
+  const cat = categories().find((k) => k.id === catOf(p));
   const tags = [
-    p.duration && `<span class="tag">${ICON.clock} مدت: ${esc(p.duration)}</span>`,
-    p.warranty && `<span class="tag">${ICON.shield} گارانتی: ${esc(p.warranty)}</span>`,
+    p.duration && `<span class="tag glass">${ICON.clock}<span>مدت: ${esc(p.duration)}</span></span>`,
+    p.warranty && `<span class="tag glass">${ICON.shield}<span>گارانتی: ${esc(p.warranty)}</span></span>`,
     p.available ? '<span class="badge ok">✓ موجود</span>' : '<span class="badge off">ناموجود</span>',
   ].filter(Boolean).join('');
-  const priceBox = `<div class="price-box">
+  const priceBox = `<div class="price-box glass lens">
       <div><div class="label">${p.compareAt ? 'قیمت ویژه' : 'قیمت'}</div><div class="big">${fa(p.price)}<small>تومان</small></div></div>
       ${p.compareAt ? `<div style="text-align:end"><span class="badge sale">٪${fa(p.discount)} تخفیف</span><div class="was">${fa(p.compareAt)} تومان</div></div>` : ''}
     </div>`;
@@ -316,16 +380,18 @@ function viewProduct({ id }) {
   let actions;
   if (!p.available) {
     actions = `<p class="note" style="margin:0 0 10px">این محصول فعلاً ناموجود است؛ برای اطلاع از موجودی به پشتیبانی پیام بدهید.</p>
-      ${S.catalog.support ? `<button class="btn ghost" data-act="support">${ICON.chat} پیام به پشتیبانی</button>` : ''}`;
+      ${S.catalog.support ? `<button class="btn ghost glass press" data-act="support">${ICON.chat}<span>پیام به پشتیبانی</span></button>` : ''}`;
   } else {
     actions = `${p.terms ? `<div class="read-hint" id="read-hint">👇 برای فعال شدن دکمه، شرایط را تا انتها بخوانید</div>` : ''}
       <div class="stack">
-        <button class="btn gold sheen" id="agree" ${p.terms ? 'disabled' : ''}>${esc(AGREE_BUTTON)}</button>
-        <button class="btn link" data-act="back">❌ انصراف</button>
+        <button class="btn gold sheen press" id="agree" ${p.terms ? 'disabled' : ''}><span>${esc(AGREE_BUTTON)}</span></button>
+        <button class="btn link" data-act="back"><span>❌ انصراف</span></button>
       </div>`;
   }
-  return `<div style="height:12px"></div>${thumbHtml(p, 'photo')}
-    <section class="p-head glass"><h1>${esc(p.name)}</h1><div class="tags">${tags}</div>${priceBox}</section>
+  return `${p.photo ? `<img class="p-photo" src="${esc(p.photo)}" alt="">` : ''}
+    <div class="p-hero">${p.photo ? brandTile(p.brand, p.icon) : tileHtml(p)}<div><h1>${esc(p.name)}</h1>${cat ? `<div class="cat">${esc(cat.name)}${p.number ? ' · شماره‌ی ' + faDigits(p.number) + ' در منو' : ''}</div>` : ''}</div></div>
+    <div class="tags">${tags}</div>
+    ${priceBox}
     ${terms}
     <div class="actionbar glass">${actions}</div>`;
 }
@@ -344,12 +410,15 @@ bind.product = ({ id }) => {
     if (h) { h.textContent = '✓ شرایط را خواندید'; h.classList.add('done'); }
     E.haptic.tap();
   };
-  if ('IntersectionObserver' in window) {
-    const io = new IntersectionObserver((es) => { if (es.some((x) => x.isIntersecting)) { unlock(); io.disconnect(); } }, { rootMargin: '0px 0px -40px 0px' });
+  if (!('IntersectionObserver' in window)) return unlock();
+  // the terms count as read once their end shows above the sticky action bar; observed after the sheet has settled
+  setTimeout(() => {
+    if (!end.isConnected) return;
+    const bar = document.querySelector('.actionbar');
+    const io = new IntersectionObserver((es) => { if (es.some((x) => x.isIntersecting)) { unlock(); io.disconnect(); } },
+      { rootMargin: `0px 0px -${(bar?.offsetHeight ?? 0) + 12}px 0px` });
     io.observe(end);
-  } else {
-    unlock();
-  }
+  }, 650);
 };
 
 async function agree(p, btn) {
@@ -358,7 +427,7 @@ async function agree(p, btn) {
   if (!S.catalog.ordering || !E.initData()) return chatPath();
   btn.disabled = true;
   const label = btn.innerHTML;
-  btn.innerHTML = '<span class="spin"></span> در حال آماده‌سازی پرداخت…';
+  btn.innerHTML = '<span class="spin"></span><span>در حال آماده‌سازی پرداخت…</span>';
   try {
     const r = await api('checkout', {
       method: 'POST',
@@ -382,7 +451,7 @@ async function agree(p, btn) {
 // ─── payment ───────────────────────────────────────────────────────────────
 function steps(n) {
   const names = ['پرداخت', 'ارسال رسید', 'تأیید'];
-  return `<div class="steps" aria-label="مراحل">${names.map((t, i) =>
+  return `<div class="steps glass" aria-label="مراحل">${names.map((t, i) =>
     `${i ? '<span class="bar"></span>' : ''}<span class="s${i + 1 === n ? ' on' : i + 1 < n ? ' done' : ''}"><i>${i + 1 < n ? '✓' : faDigits(i + 1)}</i>${t}</span>`).join('')}</div>`;
 }
 
@@ -390,7 +459,7 @@ const groupCard = (n) => faDigits(toLatin(n).replace(/\D/g, '').replace(/(\d{4})
 
 function chatButton(p, label = '💬 پرداخت و پیگیری در چت پشتیبانی') {
   if (!S.catalog.support) return '';
-  return `<button class="btn ghost" data-act="chat-buy" data-id="${p.id}">${esc(label)}</button>`;
+  return `<button class="btn ghost glass press" data-act="chat-buy" data-id="${p.id}"><span>${esc(label)}</span></button>`;
 }
 
 function viewPay({ id }) {
@@ -403,22 +472,22 @@ function viewPay({ id }) {
         <div class="preview"><img src="${esc(u.url)}" alt="پیش‌نمایش رسید"><div class="info"><b>رسید پرداخت</b>${esc(u.size)}</div></div>
         <div class="progress" id="prog" hidden><i></i></div>
         <div class="stack">
-          <button class="btn gold sheen" id="send">${ICON.upload} ارسال رسید</button>
-          <button class="btn link" id="repick">انتخاب عکس دیگر</button>
+          <button class="btn gold sheen press" id="send">${ICON.upload}<span>ارسال رسید</span></button>
+          <button class="btn link" id="repick"><span>انتخاب عکس دیگر</span></button>
         </div>
         <p class="err" id="up-err" role="alert" hidden></p>
       </section>`
     : `<div class="stack">
-        <button class="btn gold sheen" id="pick">📤 ارسال رسید همین‌جا</button>
+        <button class="btn gold sheen press" id="pick"><span>📤 ارسال رسید همین‌جا</span></button>
         ${S.catalog.support ? '<div class="or">یا</div>' + chatButton(p) : ''}
       </div>`;
   return `${steps(u ? 2 : 1)}
-    <section class="amount glass sheen">
+    <section class="amount glass lens">
       <div class="label">مبلغ قابل پرداخت</div>
       <div class="big">${fa(co.product.price)}<small>تومان</small></div>
       <div class="for">بابت «<bdi>${esc(co.product.name)}</bdi>»</div>
     </section>
-    <button class="bank" id="card" aria-label="کپی شماره کارت">
+    <button class="bank glass lens press" id="card" aria-label="کپی شماره کارت">
       <span class="row"><span class="chip-ic"></span><span class="brand-s"><img src="/miniapp/brand/logo.webp" alt="">مای آکادمی</span></span>
       <span class="num">${groupCard(co.card.number)}</span>
       <span class="row"><span class="holder">${co.card.holder ? 'به نام ' + esc(co.card.holder) : ''}</span><span class="copy">${ICON.copy}<span id="copy-l">کپی شماره کارت</span></span></span>
@@ -500,7 +569,7 @@ function sendReceipt(p) {
   E.haptic.tap();
   btn.disabled = true;
   repick.disabled = true;
-  btn.innerHTML = '<span class="spin"></span> در حال ارسال…';
+  btn.innerHTML = '<span class="spin"></span><span>در حال ارسال…</span>';
   err.hidden = true;
   prog.hidden = false;
   const bar = prog.firstElementChild;
@@ -518,7 +587,7 @@ function sendReceipt(p) {
     E.haptic.error();
     btn.disabled = false;
     repick.disabled = false;
-    btn.innerHTML = ICON.upload + ' تلاش دوباره';
+    btn.innerHTML = ICON.upload + '<span>تلاش دوباره</span>';
     prog.hidden = true;
     bar.style.width = '0';
     err.textContent = msg;
@@ -549,7 +618,7 @@ function viewChat({ id }) {
   const s = S.catalog.support;
   const outside = S.catalog.ordering && !E.initData();
   return `${steps(1)}
-    <section class="amount glass sheen">
+    <section class="amount glass lens">
       <div class="label">مبلغ</div>
       <div class="big">${fa(p.price)}<small>تومان</small></div>
       <div class="for">بابت «<bdi>${esc(p.name)}</bdi>»</div>
@@ -561,9 +630,9 @@ function viewChat({ id }) {
       <li>پس از پرداخت، عکس رسید را همان‌جا بفرستید.</li>
     </ol></section>
     <div class="stack">
-      ${s ? `<button class="btn gold sheen" data-act="chat-buy" data-id="${p.id}">${ICON.chat} ${word ? 'کپی و رفتن به چت پشتیبانی' : 'رفتن به چت پشتیبانی'}</button>`
-        : word ? `<button class="btn gold" data-act="copy-word" data-id="${p.id}">${ICON.copy} کپی «${esc(word)}»</button>` : ''}
-      <button class="btn link" data-act="back">بازگشت</button>
+      ${s ? `<button class="btn gold sheen press" data-act="chat-buy" data-id="${p.id}">${ICON.chat}<span>${word ? 'کپی و رفتن به چت پشتیبانی' : 'رفتن به چت پشتیبانی'}</span></button>`
+        : word ? `<button class="btn gold press" data-act="copy-word" data-id="${p.id}">${ICON.copy}<span>کپی «${esc(word)}»</span></button>` : ''}
+      <button class="btn link" data-act="back"><span>بازگشت</span></button>
     </div>`;
 }
 
@@ -581,21 +650,21 @@ function viewDone() {
   const r = S.result;
   const s = S.catalog?.support;
   return `<div style="height:20px"></div>${steps(3)}
-    <section class="state glass">
+    <section class="state glass lens">
       <div class="done-art"><svg viewBox="0 0 104 104"><circle class="ring" cx="52" cy="52" r="48"/><path class="tick" d="M32 54l14 14 27-30"/></svg></div>
       <h2>رسید شما ارسال شد</h2>
       <p>رسید برای بررسی ارسال شد؛ پس از تأیید، اشتراک شما فعال می‌شود و نتیجه از طریق پشتیبانی به شما اطلاع داده می‌شود.</p>
       ${r ? `<div class="summary glass"><div><span>محصول</span><b><bdi>${esc(r.product.name)}</bdi></b></div><div><span>مبلغ</span><b>${fa(r.product.price)} تومان</b></div>${r.at ? `<div><span>زمان ارسال</span><b>${esc(r.at)}</b></div>` : ''}</div>` : ''}
       <div class="stack">
-        ${s ? `<button class="btn gold sheen" data-act="support">${ICON.chat} برای پیگیری، یک پیام به پشتیبانی بدهید</button>
+        ${s ? `<button class="btn gold sheen press" data-act="support">${ICON.chat}<span>برای پیگیری، یک پیام به پشتیبانی بدهید</span></button>
           <p class="note" style="margin:0">پیام شما لازم است تا بتوانیم در ایتا جوابتان را بدهیم.</p>` : ''}
-        <button class="btn ghost" data-act="home">بازگشت به فروشگاه</button>
+        <button class="btn ghost glass press" data-act="home"><span>بازگشت به فروشگاه</span></button>
       </div>
     </section>`;
 }
 
 // ─── events ────────────────────────────────────────────────────────────────
-$app.addEventListener('click', (e) => {
+document.addEventListener('click', (e) => {
   const t = e.target.closest('[data-product],[data-chip],[data-act]');
   if (!t) return;
   if (t.dataset.product) {
@@ -609,6 +678,8 @@ $app.addEventListener('click', (e) => {
     S.filter = t.dataset.chip;
     E.haptic.select();
     document.querySelectorAll('.chip').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.chip === S.filter)));
+    movePill(false);
+    t.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
     const l = document.getElementById('list');
     if (l) l.innerHTML = listHtml();
     return;
@@ -635,6 +706,22 @@ $app.addEventListener('click', (e) => {
     load(true);
   }
 });
+
+// press feedback: spring scale + a highlight under the finger
+let pressed = null;
+const release = () => { pressed?.classList.remove('pressing'); pressed = null; };
+document.addEventListener('pointerdown', (e) => {
+  const el = e.target.closest('.press');
+  if (!el || el.disabled) return;
+  const r = el.getBoundingClientRect();
+  el.style.setProperty('--px', (e.clientX - r.left) + 'px');
+  el.style.setProperty('--py', (e.clientY - r.top) + 'px');
+  release();
+  pressed = el;
+  el.classList.add('pressing');
+}, { passive: true });
+for (const ev of ['pointerup', 'pointercancel', 'pointerleave', 'scroll']) window.addEventListener(ev, release, { passive: true, capture: ev === 'scroll' });
+window.addEventListener('resize', () => movePill(true));
 
 // ─── boot ──────────────────────────────────────────────────────────────────
 async function load(manual) {

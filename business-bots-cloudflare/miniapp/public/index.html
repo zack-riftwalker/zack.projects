@@ -11,12 +11,23 @@
   <script src="https://developer.eitaa.com/eitaa-web-app.js"></script>
   <link rel="preload" href="/miniapp/fonts/Estedad-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/miniapp/fonts/Estedad-Bold.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/miniapp/app.css?v=1">
+  <link rel="stylesheet" href="/miniapp/app.css?v=3">
   <link rel="icon" type="image/png" href="/miniapp/brand/favicon-192.png">
-  <script type="module" src="/miniapp/js/app.js?v=2"></script>
+  <script type="module" src="/miniapp/js/app.js?v=3"></script>
 </head>
 <body>
-  <div class="bg" aria-hidden="true"><div class="bg-glow g1"></div><div class="bg-glow g2"></div><div class="bg-wave"></div></div>
+  <!-- liquid glass lens: bends the backdrop near a surface's edges (Chromium: backdrop-filter: url(#lg-lens)) -->
+  <svg class="defs" width="0" height="0" aria-hidden="true" focusable="false">
+    <filter id="lg-lens" x="0" y="0" width="1" height="1" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB">
+      <feImage href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABMUlEQVR42u3dSQrDMBBFwU7IwXNrW5aHLIyMbtCQrofw3r/QWq/ev0vEErFGtPFtEdt0ekSP2KdzjHOOc43z9z1/+vz7s8Y80T3aPGObFl4j7tk/sYQSA5AOsBohF6AZwQ1wAwSgLMBmBAAABKAsQDcCgNIAuxEAABCAsgCHEQAAUB7AaQQAAJQHcBkBAABl9TYBAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAAIAAABACAAAAQAAACUClvSQIAoFQAL2oDAKBEgMMIAAAoD2A3AgAAAlAWoBsBQGmAzQgAAAhAWYBmBAClAVYjuAFugPIAFiMAKNwP+RJp8ldRe4IAAAAASUVORK5CYII=" x="0" y="0" width="1" height="1" preserveAspectRatio="none" result="map"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale="0.22" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </svg>
+  <div class="bg" aria-hidden="true">
+    <div class="aurora"><i class="b1"></i><i class="b2"></i><i class="b3"></i><i class="b4"></i></div>
+    <div class="bg-wave"></div>
+    <div class="bg-grain"></div>
+  </div>
   <div class="offline glass" id="offline" role="status"><i></i>اتصال اینترنت برقرار نیست؛ با وصل شدن، دوباره تلاش می‌کنیم.</div>
   <main id="app" aria-live="polite">
     <div class="state glass" style="margin-top:40px">
@@ -24,6 +35,7 @@
       <h2>در حال بارگذاری فروشگاه…</h2>
     </div>
   </main>
+  <div id="sheet-root"></div>
   <div id="toast" class="glass" role="status" aria-live="polite"></div>
   <noscript><p style="text-align:center;padding:40px 16px">برای استفاده از فروشگاه، اجرای جاوااسکریپت لازم است.</p></noscript>
 </body>
