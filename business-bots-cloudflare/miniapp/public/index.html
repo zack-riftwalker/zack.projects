@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="fa" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#070a15">
+  <meta name="referrer" content="no-referrer">
+  <title>مای آکادمی | فروشگاه</title>
+  <!-- Eitaa mini app SDK: must load from Eitaa's own URL, before the app's scripts -->
+  <script src="https://developer.eitaa.com/eitaa-web-app.js"></script>
+  <link rel="preload" href="/miniapp/fonts/Estedad-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/miniapp/fonts/Estedad-Bold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/miniapp/app.css?v=1">
+  <link rel="icon" type="image/png" href="/miniapp/brand/favicon-192.png">
+  <script type="module" src="/miniapp/js/app.js?v=1"></script>
+</head>
+<body>
+  <div class="bg" aria-hidden="true"><div class="bg-glow g1"></div><div class="bg-glow g2"></div><div class="bg-wave"></div></div>
+  <div class="offline glass" id="offline" role="status"><i></i>اتصال اینترنت برقرار نیست؛ با وصل شدن، دوباره تلاش می‌کنیم.</div>
+  <main id="app" aria-live="polite">
+    <div class="state glass" style="margin-top:40px">
+      <div class="art blue">🛍</div>
+      <h2>در حال بارگذاری فروشگاه…</h2>
+    </div>
+  </main>
+  <div id="toast" class="glass" role="status" aria-live="polite"></div>
+  <noscript><p style="text-align:center;padding:40px 16px">برای استفاده از فروشگاه، اجرای جاوااسکریپت لازم است.</p></noscript>
+</body>
+</html>
