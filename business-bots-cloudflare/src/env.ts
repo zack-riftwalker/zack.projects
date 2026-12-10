@@ -10,6 +10,12 @@ export interface Env {
   WEBHOOK_SECRET?: string;
   /** polls Eitaa every few seconds (EITAA_FAST_POLL); absent → the every-minute cron polls */
   EITAA_POLLER?: DurableObjectNamespace;
+  /** Eitaa mini app (MINIAPP_PLAN.md): the app token eitaayar gives the registered app; absent → in-app ordering is off */
+  EITAA_APP_TOKEN?: string;
+  /** optional: the support account's Eitaa username (without @); otherwise read from the logged-in Eitaa account */
+  EITAA_SUPPORT_USERNAME?: string;
+  /** static files of the mini app (wrangler.toml [assets]) */
+  ASSETS?: Fetcher;
 }
 
 export function parseIdList(raw: string | undefined): number[] {

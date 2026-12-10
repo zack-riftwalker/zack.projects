@@ -81,7 +81,7 @@ export const DUE_SCHEDULES_SQL = `SELECT s.*, (SELECT name FROM customer_product
 /** claims a pending schedule and remembers the product's price AND compare_at_price; RETURNING gives the claimed normal price */
 /** the Eitaa auto-reply's product read (EITAA_MENU_PLAN.md §2.2) */
 export const EITAA_PRODUCTS_SQL = `SELECT p.id, p.name, p.price, p.compare_at_price, p.is_available, p.terms_text, p.terms_entities, p.eitaa_keyword,
-       p.group_id, p.sort_order, p.duration_days, g.sort_order AS group_sort
+       p.group_id, p.sort_order, p.duration_days, p.warranty_days, p.option_label, p.photo_file_id, g.sort_order AS group_sort, g.name AS group_name
 FROM customer_products p LEFT JOIN product_groups g ON g.id = p.group_id
 WHERE p.is_active = 1`;
 export const EITAA_KEYWORDS_SQL = 'SELECT id, name, eitaa_keyword FROM customer_products WHERE is_active = 1 AND eitaa_keyword IS NOT NULL';
@@ -260,9 +260,9 @@ export class StoreDb {
   }
 
   /** Active products for the Eitaa auto-reply, with their group's sort order (one statement; ordered in code like the catalog). */
-  async getEitaaProducts(): Promise<(CustomerProduct & { group_sort: number | null })[]> {
+  async getEitaaProducts(): Promise<(CustomerProduct & { group_sort: number | null; group_name: string | null })[]> {
     const r = await this.q(EITAA_PRODUCTS_SQL).all();
-    return r.results.map((x) => this.parseProductRow(x)!) as (CustomerProduct & { group_sort: number | null })[];
+    return r.results.map((x) => this.parseProductRow(x)!) as (CustomerProduct & { group_sort: number | null; group_name: string | null })[];
   }
 
   /** Active products that have an Eitaa keyword (the duplicate check of the keyword button). */

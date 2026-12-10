@@ -35,6 +35,8 @@ const FAQ_EDITABLE_FIELDS = new Set(['question', 'answer', 'keywords']);
 const FAQ_EMBEDDING_AFFECTING_FIELDS = new Set(['question', 'keywords']);
 
 export const OUT_COUNT_SQL = "SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND direction = 'out' AND received_at > ?";
+/** Eitaa mini app receipts of one chat (stored as 'in' rows with a negative message id): [last day, last hour]. */
+export const MINIAPP_RECEIPTS_SQL = "SELECT COUNT(*) AS day, COALESCE(SUM(received_at >= ?), 0) AS hour FROM messages WHERE chat_id = ? AND direction = 'in' AND telegram_message_id < 0 AND business_connection_id = ? AND received_at >= ?";
 export const OUT_TEXT_SQL = "SELECT 1 FROM messages WHERE chat_id = ? AND direction IN ('out', 'owner') AND text = ? AND received_at > ? AND id <> ? LIMIT 1";
 
 export class MonshiDb {
@@ -123,6 +125,27 @@ export class MonshiDb {
       this.q('SELECT * FROM customers WHERE chat_id = ?', chatId),
     ]);
     return { isNew: ins.meta.changes === 1, customer: sel.results[0] as CustomerRow };
+  }
+
+  /**
+   * The Eitaa mini app's customer upsert: a new chat gets a row; an existing one only gets last_message_at (and a name
+   * when it had none). Never overwrites the username/name the Eitaa poller stored.
+   */
+  async touchCustomer(chatId: number, firstName: string | null): Promise<{ isNew: boolean; customer: CustomerRow }> {
+    const now = utcIsoNow();
+    const [ins, , sel] = await this.db.batch([
+      this.q('INSERT INTO customers (chat_id, telegram_user_id, username, first_name, first_seen_at, last_message_at) VALUES (?, NULL, NULL, ?, ?, ?) ON CONFLICT(chat_id) DO NOTHING',
+        chatId, firstName, now, now),
+      this.q('UPDATE customers SET last_message_at = ?, first_name = COALESCE(first_name, ?) WHERE chat_id = ?', now, firstName, chatId),
+      this.q('SELECT * FROM customers WHERE chat_id = ?', chatId),
+    ]);
+    return { isNew: ins.meta.changes === 1, customer: sel.results[0] as CustomerRow };
+  }
+
+  /** mini app receipts this chat sent since `daySince` (UTC ISO), and how many of them since `hourSince` */
+  async countMiniappReceipts(chatId: number, bcid: string, hourSince: string, daySince: string): Promise<{ day: number; hour: number }> {
+    const r = await this.q(MINIAPP_RECEIPTS_SQL, hourSince, chatId, bcid, daySince).first<{ day: number; hour: number }>();
+    return { day: Number(r?.day ?? 0), hour: Number(r?.hour ?? 0) };
   }
 
   async getCustomer(chatId: number): Promise<CustomerRow | null> {
