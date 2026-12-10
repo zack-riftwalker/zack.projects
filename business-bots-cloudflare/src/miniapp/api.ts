@@ -14,6 +14,7 @@ import { menuNumberOf, orderCatalogRows } from '../monshi/eitaa/menu';
 import { displayName, validateInitData, type EitaaWebAppUser } from './initData';
 import { hitLimit } from './rateLimit';
 import { entitiesToHtml } from './richText';
+import { matchBrand } from './brands';
 import { supportUsername } from './support';
 
 export const STORE_NAME = 'مای آکادمی';
@@ -81,15 +82,28 @@ export interface CatalogProduct {
   id: number; name: string; group: number | null; option: string | null;
   price: number; compareAt: number | null; discount: number | null; available: boolean;
   duration: string | null; warranty: string | null; photo: string | null; terms: string; number: number | null;
+  /** category id: «g<groupId>» for a store group, «b-<brand>» otherwise; brand = icon/tint key; icon = brand icon URL */
+  cat: string; brand: string; icon: string | null;
 }
+
+export interface CatalogCategory { id: string; name: string; brand: string; icon: string | null; count: number }
 
 export async function buildCatalog(apps: Apps, defer: (p: Promise<unknown>) => void) {
   const store = apps.store!;
   const rows = orderCatalogRows(await store.db.getEitaaProducts());
   const groups: { id: number; name: string }[] = [];
+  const categories: CatalogCategory[] = [];
   const products: CatalogProduct[] = [];
   for (const p of rows) {
     if (p.group_id != null && !groups.some((g) => g.id === p.group_id)) groups.push({ id: p.group_id, name: p.group_name ?? '' });
+    // the owner's store groups win; otherwise the brand the name mentions (MINIAPP brand categories)
+    const brand = matchBrand(p.group_id != null ? (p.group_name ?? '') + ' ' + p.name : p.name);
+    const cat = p.group_id != null
+      ? { id: 'g' + p.group_id, name: p.group_name || brand.name }
+      : { id: 'b-' + brand.key, name: brand.name };
+    const known = categories.find((c) => c.id === cat.id);
+    if (known) known.count++;
+    else categories.push({ ...cat, brand: brand.key, icon: brand.icon, count: 1 });
     const sale = hasCompareAt(p);
     products.push({
       id: p.id,
@@ -106,14 +120,20 @@ export async function buildCatalog(apps: Apps, defer: (p: Promise<unknown>) => v
       terms: entitiesToHtml(p.terms_text, p.terms_entities),
       // the number the chat menu uses («خرید N»)
       number: menuNumberOf(rows, p) ?? null,
+      cat: cat.id,
+      brand: brand.key,
+      icon: brand.icon,
     });
   }
+  // «سایر» (no brand) last; the rest keep catalog order
+  categories.sort((a, b) => Number(a.id === 'b-other') - Number(b.id === 'b-other'));
   return {
     ok: true as const,
     store: STORE_NAME,
     ordering: !!apps.env.EITAA_APP_TOKEN,
     support: await supportUsername(apps, defer),
     groups,
+    categories,
     products,
   };
 }

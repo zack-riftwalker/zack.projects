@@ -532,3 +532,31 @@ describe('POST /miniapp/api/receipt', () => {
     expect((await receipt(t, { productId: id, acceptToken: co.acceptToken })).status).toBe(503);
   });
 });
+
+describe('catalog categories', () => {
+  it('brand categories from the names (production data), store groups win, «سایر» last; «خرید N» unchanged', async () => {
+    const t = env();
+    q(t.storeDb, `INSERT INTO customer_products (id, name, price, sort_order) VALUES
+      (9, 'جمینای پرو-3ماهه', 1480000, 0), (8, 'جمینای پرو فمیلی-3ماهه', 750000, 1), (10, 'اسپاتیفای', 100000, 2),
+      (1, 'چت جیپیتی پلاس اکانت آماده - یکماهه', 2190000, 3), (4, 'ChatGPT اشتراکی - 4نفره', 750000, 4),
+      (7, 'ChatGPT business(دعوت به ورک اسپیس)', 1780000, 5), (3, 'Notion AI - سه ماهه', 1250000, 6)`);
+    let body: any = await (await get(t, '/miniapp/api/catalog')).json();
+    expect(body.categories).toEqual([
+      { id: 'b-gemini', name: 'جمینای', brand: 'gemini', icon: '/miniapp/brand/icons/gemini-color.svg', count: 2 },
+      { id: 'b-chatgpt', name: 'ChatGPT', brand: 'chatgpt', icon: '/miniapp/brand/icons/openai.svg', count: 3 },
+      { id: 'b-notion', name: 'Notion', brand: 'notion', icon: '/miniapp/brand/icons/notion.svg', count: 1 },
+      { id: 'b-other', name: 'سایر', brand: 'other', icon: null, count: 1 },
+    ]);
+    expect(body.products.map((p: any) => [p.id, p.cat, p.number])).toEqual([
+      [9, 'b-gemini', 1], [8, 'b-gemini', 2], [10, 'b-other', 3], [1, 'b-chatgpt', 4], [4, 'b-chatgpt', 5], [7, 'b-chatgpt', 6], [3, 'b-notion', 7],
+    ]);
+
+    // the owner groups the two Gemini plans: the group becomes their category (icon from the brand still)
+    const t2 = env();
+    q(t2.storeDb, "INSERT INTO product_groups (id, name, sort_order) VALUES (5, 'گوگل جمینای', 0)");
+    q(t2.storeDb, `INSERT INTO customer_products (id, name, price, sort_order, group_id) VALUES
+      (9, 'جمینای پرو-3ماهه', 1480000, 0, 5), (8, 'جمینای فمیلی', 750000, 1, 5), (3, 'Notion AI', 1250000, 2, NULL)`);
+    body = await (await get(t2, '/miniapp/api/catalog')).json();
+    expect(body.categories.map((c: any) => [c.id, c.name, c.brand, c.count])).toEqual([['g5', 'گوگل جمینای', 'gemini', 2], ['b-notion', 'Notion', 'notion', 1]]);
+  });
+});
