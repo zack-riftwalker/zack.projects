@@ -856,15 +856,14 @@ describe('mirror: failed posts can be sent again', () => {
 });
 
 describe('mirror: uploads and the gateway instance', () => {
-  it('after a failed send the next attempt uploads again under a new file id (same random_id), all on one upload host', async () => {
-    const { t, e } = await setup();
+  it('parts lost («part key» / MEDIA_EMPTY): uploads again at once under a new file id and sends again in the same tick (same random_id)', async () => {
+    const { t, e, net } = await setup();
     await t.send('monshi', post({ caption: 'c', photo: [{ file_id: 'P', file_unique_id: 'p' }] }));
     e.respond('upload.saveFilePart', OK, OK);
-    e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY' }, sentReply(e, 9));
+    e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 500, error_message: 'INTERNAL_SERVER_ERROR10 part key: 0 filename: x.jpg_1.2.3.4' }, sentReply(e, 9));
     await work(t);
-    expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1 });
-    expect(JSON.parse(rows(t)[0].progress).file).toBeUndefined();
-    await work(t, Date.now() + 60_000);
+    expect(t.tg.of('getFile')).toHaveLength(1);
+    expect(net.downloads).toHaveLength(1); // the bytes are reused within the tick
     expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'upload.saveFilePart', 'messages.sendMedia']);
     const [p1, s1, p2, s2] = e.calls.map(decodeCall);
     expect(p2.file_id).not.toBe(p1.file_id);
@@ -872,6 +871,26 @@ describe('mirror: uploads and the gateway instance', () => {
     expect(s2.random_id).toBe(s1.random_id);
     expect(e.calls[3].url).toBe(e.calls[2].url);
     expect(UPLOAD_ENDPOINTS).toContain(e.calls[3].url);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', attempts: 0 });
+  });
+
+  it('after a failed send in an earlier tick the next attempt uploads again under a new file id', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ caption: 'c', photo: [{ file_id: 'P', file_unique_id: 'p' }] }));
+    e.respond('upload.saveFilePart', OK, OK, OK);
+    const lost = { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY' };
+    e.respond('messages.sendMedia', lost, lost, lost, sentReply(e, 9));
+    await work(t);
+    // 3 uploads in the tick, all lost → the row backs off with no upload kept
+    expect(e.methods().filter((m) => m === 'upload.saveFilePart')).toHaveLength(3);
+    expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1 });
+    expect(JSON.parse(rows(t)[0].progress).file).toBeUndefined();
+    e.respond('upload.saveFilePart', OK);
+    await work(t, Date.now() + 60_000);
+    const parts = e.calls.filter((c) => c.method === 'upload.saveFilePart').map(decodeCall);
+    expect(new Set(parts.map((p) => p.file_id)).size).toBe(4);
+    const sends = e.calls.filter((c) => c.method === 'messages.sendMedia').map(decodeCall);
+    expect(new Set(sends.map((x) => x.random_id)).size).toBe(1);
     expect(rows(t)[0].status).toBe('sent');
   });
 
@@ -897,7 +916,7 @@ describe('/mirror_debug', () => {
     e.respond('upload.saveFilePart', OK, OK);
     e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY' }, sentReply(e, 77));
     e.respond('messages.deleteMessages', { _: 'messages.affectedMessages', pts: 1, pts_count: 1 });
-    await t.send('monshi', textUpdate(OWNER, '/mirror_debug'));
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug hosts'));
     expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'upload.saveFilePart', 'messages.sendMedia', 'messages.deleteMessages']);
     const [a1, a2, b1] = e.calls.map(decodeCall);
     expect(a1).toMatchObject({ flags: 3, peer: { _: 'peerUser' }, file_part: 0 });
@@ -920,11 +939,39 @@ describe('/mirror_debug', () => {
     e.respond('upload.saveFilePart', ...Array.from({ length: 6 }, () => OK));
     e.respond('messages.sendMedia', ...Array.from({ length: 6 }, () => fail));
     e.respond('messages.uploadMedia', fail);
-    await t.send('monshi', textUpdate(OWNER, '/mirror_debug'));
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug hosts'));
     const report = ownerTexts(t).at(-1)!;
     for (const v of ['A:', 'B:', 'C:', 'D:', 'E:', 'F:']) expect(report).toContain('❌ ' + v);
     expect(report).toContain('uploadMedia ✗');
     expect(report).toContain('هیچ روشی');
     expect(e.calls.filter((c) => c.url === 'https://hasan.eitaa.ir/eitaa/').map((c) => c.method)).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'messages.sendMedia']);
+  });
+});
+
+describe('/mirror_debug sizes (default)', () => {
+  it('runs every size variant, with the real sizes and part splits, and deletes the test messages', async () => {
+    const { t, e } = await setup();
+    e.respond('upload.saveFilePart', ...Array.from({ length: 20 }, () => OK));
+    const lost = { _: 'rpc_error', error_code: 500, error_message: 'INTERNAL_SERVER_ERROR10 part key: 0' };
+    e.respond('messages.sendMedia', sentReply(e, 1), () => lost, () => sentReply(e, 3)(), () => lost, () => lost, () => sentReply(e, 6)());
+    e.respond('messages.deleteMessages', { _: 'messages.affectedMessages', pts: 1, pts_count: 1 });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug'));
+    const parts = e.calls.filter((c) => c.method === 'upload.saveFilePart').map(decodeCall);
+    // A1 1 part of 633 B; A2 1 part of ~220 KB; A3 7 parts of 32 KB; A4 1 part (flags 0); A5 2 uploads
+    expect(parts.map((p) => p.bytes.length > 100_000 ? 'big' : p.bytes.length === 32768 ? '32k' : p.bytes.length < 1000 ? 'tiny' : 'rest'))
+      .toEqual(['tiny', 'big', '32k', '32k', '32k', '32k', '32k', '32k', 'rest', 'big', 'big', 'big']);
+    expect(parts[8].file_part).toBe(6);
+    expect(parts[9].flags).toBe(0);
+    const big = Buffer.from(parts[1].bytes);
+    expect(big[0]).toBe(0xff); expect(big[1]).toBe(0xd8); expect(big.at(-2)).toBe(0xff); expect(big.at(-1)).toBe(0xd9);
+    expect(Math.abs(big.length - 220_000)).toBeLessThan(10);
+    const report = ownerTexts(t).at(-1)!;
+    expect(report).toContain('✅ A1');
+    expect(report).toContain('❌ A2');
+    expect(report).toContain('✅ A3');
+    expect(report).toContain('❌ A4');
+    expect(report).toContain('✅ A5');
+    expect(report).toContain('try 1:');
+    expect(decodeCall(e.calls.at(-1)!).id).toEqual([1, 3, 6]);
   });
 });

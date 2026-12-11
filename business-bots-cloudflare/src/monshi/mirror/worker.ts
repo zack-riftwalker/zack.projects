@@ -56,6 +56,8 @@ interface Run {
   reserve: number;
   deadline: number;
   started: number;
+  /** Telegram files downloaded in this invocation (a same-tick re-upload doesn't download again) */
+  files?: Map<string, Uint8Array>;
 }
 
 class MirrorFlood extends Error {
@@ -114,6 +116,16 @@ export async function processMirror(app: MonshiApp, opts: MirrorOpts = {}): Prom
 // ─── Telegram download + Eitaa upload ────────────────────────────────────────
 
 async function download(run: Run, path: string): Promise<Uint8Array> {
+  const cached = run.files?.get(path);
+  if (cached) return cached;
+  const bytes = await fetchTelegramFile(run, path);
+  (run.files ??= new Map()).set(path, bytes);
+  return bytes;
+}
+
+const hostOf = (url: string): string => url.replace(/^https:\/\//, '').replace(/\/.*$/, '');
+
+async function fetchTelegramFile(run: Run, path: string): Promise<Uint8Array> {
   run.app.apps.budget.take();
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 60_000);
@@ -170,6 +182,7 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<R
     const r = big
       ? await call(run.app, run.s, 'upload.saveBigFilePart', { file_id: u.file_id, file_part: u.done, file_total_parts: total, bytes: chunk, ...extra }, host)
       : await call(run.app, run.s, 'upload.saveFilePart', { file_id: u.file_id, file_part: u.done, bytes: chunk, ...extra }, host);
+    console.log('📤 [Mirror] part ' + (u.done + 1) + '/' + total + ' (' + chunk.length + ' B) → ' + hostOf(host) + ' file ' + u.file_id + ': ' + (r?._ ?? r));
     if (!(r === true || r?._ === 'boolTrue')) throw new EitaaError('upload part ' + u.done + ' refused: ' + (r?._ ?? r));
     u.done += 1;
   }
@@ -252,10 +265,7 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
     await db.save(row.id, { status: 'sending', progress: JSON.stringify(prog) }, nowMs(run));
     const t = textParams(run, p);
     const base = { flags: t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), message: t.message, random_id: prog.random_id, ...(t.entities ? { entities: t.entities } : {}) };
-    const r = manual || !p.file
-      ? await send(run, 'messages.sendMessage', base)
-      // on the upload host that holds the parts: Eitaa keeps them on the instance that received them
-      : await send(run, 'messages.sendMedia', { ...base, media: uploadedMedia(p, prog.file!) }, uploadEndpoint(String(prog.file!.id)));
+    const r = manual || !p.file ? await send(run, 'messages.sendMessage', base) : await sendUploaded(run, row, p, prog, base);
     const ids = r === null ? [null] : sentIds(r, [prog.random_id]);
     delete prog.upload;
     await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify(ids), progress: JSON.stringify(prog), lease_until: 0, error: null }, nowMs(run));
@@ -263,6 +273,36 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
     else await published(run, row.id, p, ids);
   } catch (err) {
     await failed(run, row, prog, p, err);
+  }
+}
+
+/** Errors that mean the gateway lost the uploaded parts (they live on one instance behind the upload host). */
+const PARTS_LOST = /part key|MEDIA_EMPTY|FILE_PART|FILE_PARTS_INVALID|FILE_ID_INVALID/;
+export const TICK_UPLOADS = 3;
+
+/**
+ * sendMedia on the upload host holding the parts. If the gateway lost them («part key» / MEDIA_EMPTY), upload again
+ * right away under a new file id (so likely another host/instance) and send again — up to TICK_UPLOADS uploads in
+ * this invocation. Same random_id every time: a send that did get through is not posted twice.
+ */
+async function sendUploaded(run: Run, row: MirrorRow, p: MirrorPayload, prog: Progress, base: Record<string, unknown>): Promise<any | null> {
+  for (let k = 1; ; k++) {
+    const host = uploadEndpoint(String(prog.file!.id));
+    console.log('📨 [Mirror] sendMedia ' + row.tg_message_id + ' → ' + hostOf(host) + ' file ' + prog.file!.id + ' (upload ' + k + ')');
+    try {
+      return await send(run, 'messages.sendMedia', { ...base, media: uploadedMedia(p, prog.file!) }, host);
+    } catch (err) {
+      const reason = errText(err);
+      const path = prog.upload?.path;
+      const need = partCount(prog.upload?.size ?? p.file?.file_size ?? 0) + FINISH_UNITS + 1;
+      if (!PARTS_LOST.test(reason) || k >= TICK_UPLOADS || left(run) < need || timeUp(run)) throw err;
+      console.warn('🔁 [Mirror] ' + row.tg_message_id + ': parts lost on ' + hostOf(host) + ' (' + reason.slice(0, 80) + '), uploading again');
+      delete prog.file;
+      prog.upload = { file_id: randomLong(), done: 0, ...(path ? { path } : {}) };
+      const up = await uploadFile(run, p, prog);
+      if (up === 'paused' || up === 'too_big') throw err;
+      prog.file = up;
+    }
   }
 }
 
