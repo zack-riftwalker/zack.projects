@@ -11,6 +11,7 @@ import { MirrorDb } from '../mirror/db';
 import { MAX_LAST, mirrorLast, mirrorOne, parsePostRef } from '../mirror/backfill';
 import { cleanUsername, extractPost, TYPE_FA, type MirrorPayload } from '../mirror/transform';
 import type { MonshiCtx } from '../types';
+import { MONSHI_ALLOWED_UPDATES, MONSHI_MAX_CONNECTIONS } from '../../setup';
 import { adminGuard, commandArgs } from './common';
 
 const SETUP =
@@ -124,6 +125,34 @@ export async function cmdMirror(ctx: MonshiCtx): Promise<void> {
 export async function cmdMirrorSetup(ctx: MonshiCtx): Promise<void> {
   ctx.session.mirror_await_forward = true;
   await ctx.reply(SETUP);
+  const note = await refreshWebhook(ctx);
+  if (note) await ctx.reply(note);
+}
+
+/**
+ * A webhook registered before the mirror existed doesn't receive channel posts: re-register it with Monshi's full
+ * allowed_updates — same URL, same secret token (without it every webhook call would be rejected). Nothing to do → null.
+ */
+export async function refreshWebhook(ctx: MonshiCtx): Promise<string | null> {
+  const app = ctx.app;
+  try {
+    const info = await app.api.getWebhookInfo();
+    const have = new Set(info.allowed_updates ?? []);
+    // no allowed_updates = Telegram's default set: register the explicit list anyway, as /setup does
+    if (info.url && info.allowed_updates && MONSHI_ALLOWED_UPDATES.every((u) => have.has(u as any))) return null;
+    const secret = app.apps.env.WEBHOOK_SECRET;
+    if (!info.url || !secret) return '⚠️ برای دریافت پست‌های کانال، یک بار /setup را اجرا کنید (وب‌هوک ربات باید دوباره ثبت شود).';
+    await app.api.setWebhook(info.url, {
+      secret_token: secret,
+      allowed_updates: MONSHI_ALLOWED_UPDATES as any,
+      max_connections: MONSHI_MAX_CONNECTIONS,
+      drop_pending_updates: false,
+    });
+    return '✅ دریافت پست‌های کانال فعال شد';
+  } catch (err: any) {
+    console.warn('⚠️ [Mirror] webhook refresh failed:', err?.description ?? err?.message ?? err);
+    return '⚠️ فعال کردن دریافت پست‌های کانال ناموفق بود؛ لطفاً یک بار /setup را اجرا کنید.';
+  }
 }
 
 export async function cmdMirrorEitaa(ctx: MonshiCtx): Promise<void> {

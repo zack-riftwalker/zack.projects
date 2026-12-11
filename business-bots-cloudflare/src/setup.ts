@@ -6,7 +6,8 @@ import { clearBotInfoCache } from './lib/botinfo';
 import type { Db } from './lib/budget';
 
 const STORE_ALLOWED_UPDATES = ['message', 'callback_query'];
-const MONSHI_ALLOWED_UPDATES = ['message', 'callback_query', 'business_connection', 'business_message', 'channel_post', 'edited_channel_post', 'my_chat_member'];
+export const MONSHI_ALLOWED_UPDATES = ['message', 'callback_query', 'business_connection', 'business_message', 'channel_post', 'edited_channel_post', 'my_chat_member'];
+export const MONSHI_MAX_CONNECTIONS = 3;
 
 interface BotReport {
   enabled: boolean;
@@ -59,7 +60,7 @@ export async function handleSetup(req: Request, env: Env, deps: Deps = {}): Prom
   if (!env.MONSHI_BOT_TOKEN) monshi.problems.push('MONSHI_BOT_TOKEN is not set');
   if (!(Number(env.MONSHI_ADMIN_USER_ID) > 0)) monshi.problems.push('MONSHI_ADMIN_USER_ID is empty or invalid');
   monshi.gemini = !!env.GEMINI_API_KEY;
-  if (apps.monshi) Object.assign(monshi, await setupOne('monshi', origin, env.WEBHOOK_SECRET, apps.monshi.api, apps.monshi.raw, MONSHI_ALLOWED_UPDATES, 3));
+  if (apps.monshi) Object.assign(monshi, await setupOne('monshi', origin, env.WEBHOOK_SECRET, apps.monshi.api, apps.monshi.raw, MONSHI_ALLOWED_UPDATES, MONSHI_MAX_CONNECTIONS));
 
   return new Response(JSON.stringify({ store, monshi }, null, 2), { headers: { 'content-type': 'application/json' } });
 }

@@ -25,6 +25,7 @@ export function makeFakeTelegram() {
   const botName: Record<string, string> = {};
   // channel posts forwardMessage can read: 'chatId:messageId' → message content
   const channelPosts = new Map<string, any>();
+  let webhookInfo: any = { url: '', has_custom_certificate: false, pending_update_count: 0 };
 
   const canned = (call: Call): any => {
     const { method, payload, token } = call;
@@ -43,6 +44,8 @@ export function makeFakeTelegram() {
       }
       case 'forwardMessage':
         return { message_id: ++mid, date: 0, chat: { id: payload?.chat_id, type: 'private' }, ...channelPosts.get(payload?.from_chat_id + ':' + payload?.message_id) };
+      case 'getWebhookInfo':
+        return webhookInfo;
       case 'copyMessage':
         return { message_id: ++mid };
       case 'getFile':
@@ -96,6 +99,8 @@ export function makeFakeTelegram() {
     fail(method: string, when: (c: Call) => boolean, code = 403, description = 'Forbidden: bot was blocked by the user', times = -1) {
       rules.push({ method, when, code, description, times });
     },
+    /** what getWebhookInfo answers */
+    setWebhookInfo(info: any) { webhookInfo = info; },
     clearRules() { rules.length = 0; },
     of(method: string, chatId?: number) {
       return calls.filter((c) => c.method === method && (chatId === undefined || c.payload?.chat_id === chatId));

@@ -221,7 +221,7 @@ describe('mirror: queueing channel posts', () => {
   it('/mirror_setup + a forwarded channel post sets the source', async () => {
     const { t } = await setup({ configured: false });
     await t.send('monshi', textUpdate(OWNER, '/mirror_setup'));
-    expect(ownerTexts(t).at(-1)).toContain('/mirror_eitaa');
+    expect(ownerTexts(t).some((x) => x.includes('/mirror_eitaa'))).toBe(true);
     const fwd = textUpdate(OWNER, 'یک پست');
     fwd.message.forward_origin = { type: 'channel', chat: CH, message_id: 3, date: 1 };
     await t.send('monshi', fwd);
@@ -742,5 +742,48 @@ describe('mirror: review fixes', () => {
     await t.send('monshi', callbackUpdate(OWNER, 'mirdelok:' + id));
     expect(e.calls).toHaveLength(0);
     expect(rows(t)[0].status).toBe('sent');
+  });
+});
+
+describe('mirror: /mirror_setup refreshes the webhook', () => {
+  const URL_ = 'https://bots.example.workers.dev/tg/monshi';
+  const OLD = ['message', 'callback_query', 'business_connection', 'business_message'];
+
+  it('old allowed_updates → setWebhook on the SAME url with the secret token and the full list', async () => {
+    const { t } = await setup();
+    t.tg.setWebhookInfo({ url: URL_, has_custom_certificate: false, pending_update_count: 0, allowed_updates: OLD, max_connections: 3 });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_setup'));
+    const sets = t.tg.of('setWebhook');
+    expect(sets).toHaveLength(1);
+    expect(sets[0].payload).toMatchObject({
+      url: URL_, secret_token: t.env.WEBHOOK_SECRET, max_connections: 3,
+      allowed_updates: ['message', 'callback_query', 'business_connection', 'business_message', 'channel_post', 'edited_channel_post', 'my_chat_member'],
+    });
+    expect(ownerTexts(t).at(-1)).toBe('✅ دریافت پست‌های کانال فعال شد');
+  });
+
+  it('already up to date → no setWebhook', async () => {
+    const { t } = await setup();
+    t.tg.setWebhookInfo({ url: URL_, has_custom_certificate: false, pending_update_count: 0, allowed_updates: [...OLD, 'channel_post', 'edited_channel_post', 'my_chat_member'] });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_setup'));
+    expect(t.tg.of('setWebhook')).toHaveLength(0);
+    expect(ownerTexts(t).some((x) => x.includes('فعال شد'))).toBe(false);
+  });
+
+  it('no webhook url → no setWebhook, the owner is told to run /setup; a notify account can\'t trigger it', async () => {
+    const { t } = await setup();
+    await t.send('monshi', textUpdate({ id: NOTIFY }, '/mirror_setup'));
+    expect(t.tg.of('getWebhookInfo')).toHaveLength(0);
+    await t.send('monshi', textUpdate(OWNER, '/mirror_setup'));
+    expect(t.tg.of('setWebhook')).toHaveLength(0);
+    expect(ownerTexts(t).at(-1)).toContain('/setup');
+  });
+
+  it('a failing setWebhook only warns the owner', async () => {
+    const { t } = await setup();
+    t.tg.setWebhookInfo({ url: URL_, has_custom_certificate: false, pending_update_count: 0, allowed_updates: OLD });
+    t.tg.fail('setWebhook', () => true, 400, 'Bad Request: nope');
+    await t.send('monshi', textUpdate(OWNER, '/mirror_setup'));
+    expect(ownerTexts(t).at(-1)).toContain('ناموفق');
   });
 });
