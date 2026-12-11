@@ -233,6 +233,14 @@ export const onMirrorCallback = adminGuard(async (ctx) => {
     await ctx.answerCallbackQuery({ text: unit.some((r) => r.status === 'deleted') ? 'قبلاً حذف شده' : 'پیامی برای حذف پیدا نشد', show_alert: true });
     return;
   }
+  // sent to an Eitaa channel that is no longer the configured one: the same ids there are other posts
+  const leader = unit.find((r) => r.id === id);
+  const sentTo = leader ? await db.channelOf(leader) : undefined;
+  const cfg = await loadMirrorConfig(app);
+  if (sentTo !== undefined && sentTo !== cfg.eitaa?.id) {
+    await ctx.answerCallbackQuery({ text: 'این پست در کانال ایتای قبلی منتشر شده؛ لطفاً از خود ایتا حذفش کنید.', show_alert: true });
+    return;
+  }
   if (action === 'mirdel') {
     await ctx.answerCallbackQuery();
     await ctx.reply('این پست' + (ids.length > 1 ? ' (' + ids.length + ' پیام)' : '') + ' از کانال ایتا حذف شود؟', Markup.inlineKeyboard([[
@@ -241,7 +249,6 @@ export const onMirrorCallback = adminGuard(async (ctx) => {
     return;
   }
   if (action !== 'mirdelok') return void (await ctx.answerCallbackQuery());
-  const cfg = await loadMirrorConfig(app);
   const s = await loadSession(app);
   if (!s || !cfg.eitaa) {
     await ctx.answerCallbackQuery({ text: 'ایتا یا کانال ایتا تنظیم نیست', show_alert: true });

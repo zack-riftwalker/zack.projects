@@ -659,3 +659,88 @@ describe('mirror: existing posts', () => {
     expect(t.tg.of('forwardMessage')).toHaveLength(0);
   });
 });
+
+describe('mirror: review fixes', () => {
+  const media = (id: string) => ({ _: 'messageMediaPhoto', flags: 1, photo: { _: 'photo', flags: 0, id, access_hash: '9' + id, file_reference: [1, 2, 3], date: 1, sizes: [], dc_id: 1 } });
+
+  /** Album 201+202 uploaded; its sendMultiMedia answer is lost (no answer queued) → the leader is left «sending». */
+  async function albumSending() {
+    const s = await setup();
+    await s.t.send('monshi', post({ message_id: 201, media_group_id: 'G', caption: 'آلبوم', photo: [{ file_id: 'A', file_unique_id: 'a' }] }));
+    await s.t.send('monshi', post({ message_id: 202, media_group_id: 'G', photo: [{ file_id: 'B', file_unique_id: 'b' }] }));
+    s.e.respond('upload.saveFilePart', OK, OK);
+    s.e.respond('messages.uploadMedia', media('61'), media('62'));
+    const at = Date.now() + ALBUM_WAIT_MS + 1000;
+    await work(s.t, at);
+    expect(rows(s.t).map((r) => r.status)).toEqual(['sending', 'pending']);
+    const first = decodeCall(s.e.calls.at(-1)!);
+    s.e.calls.length = 0;
+    return { ...s, at, rids: first.multi_media.map((m: any) => m.random_id) };
+  }
+
+  it('a failed album fails as a whole: its other items are not published later on their own', async () => {
+    const { t, e, at } = await albumSending();
+    e.respond('messages.sendMultiMedia', { _: 'rpc_error', error_code: 403, error_message: 'CHAT_WRITE_FORBIDDEN' });
+    await work(t, at + 60_000);
+    e.calls.length = 0;
+    await work(t, at + 30 * 60_000);
+    await work(t, at + 60 * 60_000);
+    expect(e.calls).toHaveLength(0);
+    expect(rows(t).map((r) => r.status)).toEqual(['failed', 'failed']);
+    expect(ownerTexts(t).filter((x) => x.includes('ناموفق'))).toHaveLength(1);
+  });
+
+  it('an album item that arrives while the album is being sent is not marked sent without being posted', async () => {
+    const { t, e, at } = await albumSending();
+    await t.send('monshi', post({ message_id: 203, media_group_id: 'G', photo: [{ file_id: 'C', file_unique_id: 'c' }] }));
+    e.respond('messages.sendMultiMedia', sentReply(e, 300));
+    await work(t, Date.now() + ALBUM_WAIT_MS + 60_000);
+    expect(e.methods()).toEqual(['messages.sendMultiMedia']);
+    expect(rows(t).map((r) => r.status)).toEqual(['sent', 'sent', 'pending']);
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 400));
+    await work(t, Date.now() + ALBUM_WAIT_MS + 120_000);
+    expect(rows(t).map((r) => r.status)).toEqual(['sent', 'sent', 'sent']);
+    expect(rows(t)[2].eitaa_msg_ids).toBe('[400]');
+    void at;
+  });
+
+  it('an earlier album item arriving late does not restart a half-sent album with new random ids', async () => {
+    const { t, e, rids } = await albumSending();
+    await t.send('monshi', post({ message_id: 200, media_group_id: 'G', photo: [{ file_id: 'Z', file_unique_id: 'z' }] }));
+    e.respond('messages.sendMultiMedia', { _: 'rpc_error', error_code: 400, error_message: 'RANDOM_ID_DUPLICATE' });
+    await work(t, Date.now() + ALBUM_WAIT_MS + 60_000);
+    expect(e.methods()).toEqual(['messages.sendMultiMedia']);
+    expect(decodeCall(e.calls[0]).multi_media.map((m: any) => m.random_id)).toEqual(rids);
+    const st = Object.fromEntries(rows(t).map((r) => [r.tg_message_id, r.status]));
+    expect(st).toEqual({ 200: 'pending', 201: 'sent', 202: 'sent' });
+  });
+
+  it('an edit of an album item while the album is being sent waits; the album still goes out with its media', async () => {
+    const { t, e } = await albumSending();
+    await t.send('monshi', edited({ message_id: 202, media_group_id: 'G', caption: 'نو', photo: [{ file_id: 'B2', file_unique_id: 'b2' }] }));
+    await work(t, Date.now()); // the album is backing off (its next try is 15 s away); the edit is due now
+    e.respond('messages.sendMultiMedia', sentReply(e, 300));
+    await work(t, Date.now() + 60_000);
+    const multi = decodeCall(e.calls.find((c) => c.method === 'messages.sendMultiMedia')!).multi_media;
+    expect(multi.map((m: any) => m.media?.id?.id)).toEqual(['61', '62']);
+    expect(rows(t).slice(0, 2).map((r) => r.status)).toEqual(['sent', 'sent']);
+  });
+
+  it('after /mirror_eitaa switches channels, old posts are neither edited nor deleted in the new channel', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ message_id: 901, text: 'قدیمی' }));
+    e.respond('messages.sendMessage', sentReply(e, 800));
+    await work(t);
+    const id = rows(t)[0].id;
+    setState(t, 'mirror_eitaa', JSON.stringify({ id: '5353', access_hash: '88' }));
+    e.calls.length = 0;
+    await t.send('monshi', edited({ message_id: 901, text: 'ویرایش' }));
+    await work(t);
+    expect(e.calls).toHaveLength(0);
+    expect(rows(t)[1]).toMatchObject({ kind: 'edit', status: 'skipped' });
+    await t.send('monshi', callbackUpdate(OWNER, 'mirdelok:' + id));
+    expect(e.calls).toHaveLength(0);
+    expect(rows(t)[0].status).toBe('sent');
+  });
+});

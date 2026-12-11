@@ -44,6 +44,8 @@ interface Progress {
   manual?: boolean;
   album?: { items: number[]; random_ids: string[]; members: number[] };
   member_of?: number;
+  /** the Eitaa channel id it was sent to (edits and deletes must go to that one) */
+  eitaa?: string;
 }
 
 interface Run {
@@ -242,6 +244,7 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
       return;
     }
     prog.random_id ??= randomLong();
+    prog.eitaa = run.cfg.eitaa!.id;
     await db.save(row.id, { status: 'sending', progress: JSON.stringify(prog) }, nowMs(run));
     const t = textParams(run, p);
     const base = { flags: t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), message: t.message, random_id: prog.random_id, ...(t.entities ? { entities: t.entities } : {}) };
@@ -262,14 +265,21 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
 
 async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
   const { db } = run;
-  const group = await db.openGroup(first.tg_chat_id, first.media_group_id!);
+  let group = await db.openGroup(first.tg_chat_id, first.media_group_id!);
+  // an album already being sent keeps its leader and its items: one that arrived late (even with a lower id) is not
+  // added to it now — it would be marked sent without being posted, or the album restarted with new random ids
+  const sendingRow = group.find((g) => g.status === 'sending' && parseProgress(g.progress).album);
+  if (sendingRow) {
+    const members = new Set(parseProgress(sendingRow.progress).album!.members);
+    group = group.filter((g) => members.has(g.id));
+  }
   if (!group.length) return;
   const now = nowMs(run);
-  if (now - Math.max(...group.map((g) => g.created_at)) < ALBUM_WAIT_MS) return; // more items may still come
-  const leader = group[0];
+  if (!sendingRow && now - Math.max(...group.map((g) => g.created_at)) < ALBUM_WAIT_MS) return; // more items may still come
+  const leader = sendingRow ?? group[0];
   if (leader.next_at > now) return; // backing off after an error
   if (!(await db.claim(leader.id, now, LEASE_MS))) return;
-  if (group.length === 1) return processPost(run, leader, true);
+  if (group.length === 1 && !sendingRow) return processPost(run, leader, true);
 
   const progs = new Map(group.map((g) => [g.id, parseProgress(g.progress)]));
   const payloads = new Map(group.map((g) => [g.id, JSON.parse(g.payload) as MirrorPayload]));
@@ -309,6 +319,7 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
       const included = group.filter((g) => progs.get(g.id)!.media).map((g) => g.id);
       lp.album = { items: included, random_ids: included.map(() => randomLong()), members: group.map((g) => g.id) };
       if (!included.length) lp.album.random_ids = [randomLong()];
+      lp.eitaa = run.cfg.eitaa!.id;
       await db.save(leader.id, { status: 'sending', progress: JSON.stringify(lp) }, nowMs(run));
     }
     const album = lp.album!;
@@ -346,7 +357,9 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
     }
   } catch (err) {
     if (current.id !== leader.id) await db.save(current.id, { progress: JSON.stringify(progs.get(current.id)) }, nowMs(run)).catch(() => {});
-    await failed(run, leader, lp, payloads.get(leader.id)!, err);
+    if (await failed(run, leader, lp, payloads.get(leader.id)!, err)) {
+      await db.markFailed(group.filter((g) => g.id !== leader.id).map((g) => g.id), 'album failed', nowMs(run));
+    }
   }
 }
 
@@ -364,7 +377,11 @@ async function processEdit(run: Run, row: MirrorRow): Promise<void> {
     const op: MirrorPayload = JSON.parse(orig.payload);
     const mediaChanged = (op.file?.file_unique_id ?? null) !== (p.file?.file_unique_id ?? null);
     if (orig.status !== 'sent') {
-      if (orig.status === 'pending' && orig.lease_until <= nowMs(run)) {
+      // an album item is busy while its album is claimed or being sent (only the leader holds the lease/status)
+      const albumBusy = orig.status === 'pending' && orig.media_group_id
+        ? (await db.openGroup(orig.tg_chat_id, orig.media_group_id)).some((g) => g.status === 'sending' || g.lease_until > nowMs(run))
+        : false;
+      if (orig.status === 'pending' && orig.lease_until <= nowMs(run) && !albumBusy) {
         // not out yet: it goes out with the new content (a new file is uploaded from scratch)
         const keep = parseProgress(orig.progress);
         await db.save(orig.id, { payload: JSON.stringify({ ...p, media_group_id: op.media_group_id }), ...(mediaChanged ? { progress: JSON.stringify({ member_of: keep.member_of }) } : {}) }, nowMs(run));
@@ -375,6 +392,8 @@ async function processEdit(run: Run, row: MirrorRow): Promise<void> {
     }
     const id = (JSON.parse(orig.eitaa_msg_ids ?? '[]') as (number | null)[]).find((x): x is number => typeof x === 'number');
     if (id === undefined) return void (await done('skipped', 'no eitaa id'));
+    const ch = await db.channelOf(orig);
+    if (ch !== undefined && ch !== run.cfg.eitaa!.id) return void (await done('skipped', 'eitaa channel changed'));
     const t = textParams(run, p);
     if (!t.message.trim() && op.type === 'text') return void (await done('skipped', 'empty text'));
     try {
@@ -405,7 +424,8 @@ function hint(reason: string): string {
   return 'چند بار تلاش شد و نشد؛ لطفاً دستی منتشر کنید.';
 }
 
-async function failed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload, err: unknown): Promise<void> {
+/** Records a failed try; true = final (the owner was told). */
+async function failed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload, err: unknown): Promise<boolean> {
   if (err instanceof BudgetExceededError) throw err;
   const reason = errText(err);
   const now = nowMs(run);
@@ -425,7 +445,8 @@ async function failed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload
   if (PERMANENT.test(reason) || attempts >= MAX_ATTEMPTS) {
     await run.db.save(row.id, { status: 'failed', attempts, error: reason, progress: JSON.stringify(prog), lease_until: 0 }, now);
     await tellOwner(run, '❌ ' + (row.kind === 'edit' ? 'ویرایش' : 'انتشار') + ' این پست در ایتا ناموفق بود.\nعلت: ' + reason + '\n' + hint(reason) + '\n' + postLink(p));
-    return;
+    return true;
   }
   await run.db.save(row.id, { attempts, error: reason, progress: JSON.stringify(prog), next_at: now + backoff(attempts), lease_until: 0 }, now);
+  return false;
 }

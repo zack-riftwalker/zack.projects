@@ -94,6 +94,27 @@ export class MirrorDb {
     ).bind(id, id).all<MirrorRow>()).results;
   }
 
+  /** The other items of a failed album fail with it (else they would be published later as an album of their own). */
+  async markFailed(ids: number[], error: string, now: number): Promise<void> {
+    if (!ids.length) return;
+    await this.db.prepare(
+      "UPDATE mirror_posts SET status = 'failed', error = ?, lease_until = 0, updated_at = ? WHERE status IN ('pending', 'sending') AND id IN (" + ids.map(() => '?').join(', ') + ')',
+    ).bind(error, now, ...ids).run();
+  }
+
+  /**
+   * The Eitaa channel id a sent post went to (stored in its progress, or its album leader's); undefined = not recorded.
+   * Its Eitaa message ids mean nothing in another channel: an edit or delete there would hit someone else's post.
+   */
+  async channelOf(row: MirrorRow): Promise<string | undefined> {
+    const prog = row.progress ? JSON.parse(row.progress) : {};
+    if (prog.eitaa) return String(prog.eitaa);
+    if (typeof prog.member_of !== 'number') return undefined;
+    const leader = await this.get(prog.member_of);
+    const lp = leader?.progress ? JSON.parse(leader.progress) : {};
+    return lp.eitaa ? String(lp.eitaa) : undefined;
+  }
+
   async markDeleted(ids: number[], now: number): Promise<void> {
     if (!ids.length) return;
     await this.db.prepare(
