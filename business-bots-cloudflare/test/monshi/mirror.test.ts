@@ -47,10 +47,17 @@ function network(e: E, sizes: Record<string, number> = {}, pages: Record<string,
 /** The send's answer: an updateMessageID per random_id of the call being answered. */
 const sentReply = (e: E, base = 500) => () => {
   const c = decodeCall(e.calls.at(-1)!);
-  const rids: string[] = c.multi_media ? c.multi_media.map((m: any) => m.random_id) : [c.random_id];
+  const rids: string[] = c.multi_media ? c.multi_media.map((m: any) => m.random_id) : Array.isArray(c.random_id) ? c.random_id : [c.random_id];
   return { _: 'updates', updates: rids.map((r, i) => ({ _: 'updateMessageID', id: base + i, random_id: r })), users: [], chats: [], date: 1, seq: 0 };
 };
 const OK = { _: 'boolTrue' };
+const AFFECTED = { _: 'messages.affectedMessages', pts: 1, pts_count: 1 };
+/** media: staged in Saved Messages (ids from selfBase), forwarded to the channel (ids from chanBase), copy deleted */
+function staged(e: E, chanBase: number, selfBase = 7000, album = false) {
+  e.respond(album ? 'messages.sendMultiMedia' : 'messages.sendMedia', sentReply(e, selfBase));
+  e.respond('messages.forwardMessages', sentReply(e, chanBase));
+  e.respond('messages.deleteMessages', AFFECTED);
+}
 
 async function setup(opts: { sizes?: Record<string, number>; configured?: boolean; pages?: Record<string, string>; channel?: any } = {}) {
   const e = fakeEitaa();
@@ -284,25 +291,32 @@ describe('mirror: publishing on Eitaa', () => {
     const { t, e, net } = await setup({ sizes: { P1: 700_000 } });
     await t.send('monshi', post({ caption: 'عکس', photo: [{ file_id: 's', file_unique_id: 's' }, { file_id: 'P1', file_unique_id: 'p1', file_size: 700_000 }] }));
     e.respond('upload.saveFilePart', OK, OK, OK);
-    e.respond('messages.sendMedia', sentReply(e, 31));
+    staged(e, 31, 7001);
     await work(t);
     expect(t.tg.of('getFile')[0].payload.file_id).toBe('P1');
     expect(net.downloads).toHaveLength(1);
-    expect(e.methods()).toEqual(['upload.saveFilePart', 'upload.saveFilePart', 'upload.saveFilePart', 'messages.sendMedia']);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'upload.saveFilePart', 'upload.saveFilePart', 'messages.sendMedia', 'messages.forwardMessages', 'messages.deleteMessages']);
     const parts = e.calls.slice(0, 3).map(decodeCall);
     expect(parts.map((p) => p.file_part)).toEqual([0, 1, 2]);
     expect(parts.map((p) => p.bytes.length)).toEqual([262144, 262144, 700_000 - 2 * 262144]);
     expect(new Set(parts.map((p) => p.file_id)).size).toBe(1);
-    expect(parts[0]).toMatchObject({ flags: 3, peer: { _: 'peerChannel', channel_id: '4242' }, totalFileSize: '700000' });
+    expect(parts[0]).toMatchObject({ flags: 3, peer: { _: 'peerUser', user_id: '69152770' }, totalFileSize: '700000' });
     // the parts go to ONE of Eitaa's upload hosts (the API host answers them but the send then fails: MEDIA_EMPTY)
     const hosts = new Set(e.calls.slice(0, 3).map((c) => c.url));
     expect(hosts.size).toBe(1);
     expect(UPLOAD_ENDPOINTS).toContain([...hosts][0]);
     // …and the send goes to that same host: Eitaa keeps the parts on the gateway instance that received them
     expect(e.calls[3].url).toBe([...hosts][0]);
+    // staged in our own Saved Messages (the way Eitaa accepts an upload) …
     const send = decodeCall(e.calls[3]);
+    expect(send.peer).toEqual({ _: 'inputPeerSelf' });
     expect(send.media).toMatchObject({ _: 'inputMediaUploadedPhoto', file: { _: 'inputFile', parts: 3, id: parts[0].file_id, md5_checksum: '' } });
     expect(send.message).toBe('عکس');
+    // … forwarded to the channel without the author, then the copy is deleted
+    const fwd = decodeCall(e.calls[4]);
+    expect(fwd).toMatchObject({ flags: 1 << 11, from_peer: { _: 'inputPeerSelf' }, id: [7001], to_peer: { _: 'inputPeerChannel', channel_id: '4242' } });
+    expect(fwd.random_id).toEqual([JSON.parse(rows(t)[0].progress).random_id]);
+    expect(decodeCall(e.calls[5])).toMatchObject({ flags: 1, id: [7001] });
     expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[31]' });
   });
 
@@ -311,7 +325,7 @@ describe('mirror: publishing on Eitaa', () => {
     const { t, e, net } = await setup({ sizes: { BIG: size } });
     await t.send('monshi', post({ caption: 'فایل', document: { file_id: 'BIG', file_unique_id: 'big', file_size: size, file_name: 'a.zip', mime_type: 'application/zip' } }));
     e.respond('upload.saveBigFilePart', ...Array.from({ length: 44 }, () => OK));
-    e.respond('messages.sendMedia', sentReply(e, 44));
+    staged(e, 44);
     const b1 = await work(t, Date.now(), { reserve: 30 }); // leaves ~20 calls: not enough for 44 parts
     expect(b1.used).toBeLessThanOrEqual(50 - 30);
     const done1 = e.methods().filter((m) => m === 'upload.saveBigFilePart').length;
@@ -331,10 +345,10 @@ describe('mirror: publishing on Eitaa', () => {
     expect(new Set(parts.map((p) => p.file_id)).size).toBe(1);
     expect(new Set(e.calls.filter((c) => c.method === 'upload.saveBigFilePart').map((c) => c.url)).size).toBe(1);
     expect(parts.every((p) => p.file_total_parts === 44)).toBe(true);
-    expect(parts.every((p) => p.flags === 3 && p.peer?.channel_id === '4242' && String(p.totalFileSize) === String(size))).toBe(true);
+    expect(parts.every((p) => p.flags === 3 && p.peer?.user_id === '69152770' && String(p.totalFileSize) === String(size))).toBe(true);
     expect(t.tg.of('getFile')).toHaveLength(1); // the file path is kept between invocations
     expect(net.downloads).toHaveLength(runs); // re-downloaded per invocation (never held between them)
-    const send = decodeCall(e.calls.at(-1)!);
+    const send = decodeCall(e.calls.find((c) => c.method === 'messages.sendMedia')!);
     expect(send.media).toMatchObject({ _: 'inputMediaUploadedDocument', flags: 16, mime_type: 'application/zip', file: { _: 'inputFileBig', parts: 44 } });
     expect(rows(t)[0].status).toBe('sent');
   });
@@ -379,9 +393,13 @@ describe('mirror: publishing on Eitaa', () => {
     const media = (id: string) => ({ _: 'messageMediaPhoto', flags: 1, photo: { _: 'photo', flags: 0, id, access_hash: '9' + id, file_reference: [1, 2, 3], date: 1, sizes: [], dc_id: 1 } });
     e.respond('upload.saveFilePart', OK, OK);
     e.respond('messages.uploadMedia', media('61'), media('62'));
-    e.respond('messages.sendMultiMedia', sentReply(e, 300));
+    staged(e, 300, 7000, true);
     await work(t, Date.now() + ALBUM_WAIT_MS + 1000);
-    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.uploadMedia', 'upload.saveFilePart', 'messages.uploadMedia', 'messages.sendMultiMedia']);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.uploadMedia', 'upload.saveFilePart', 'messages.uploadMedia', 'messages.sendMultiMedia', 'messages.forwardMessages', 'messages.deleteMessages']);
+    expect(decodeCall(e.calls[1]).peer).toEqual({ _: 'inputPeerSelf' });
+    expect(decodeCall(e.calls[4]).peer).toEqual({ _: 'inputPeerSelf' });
+    expect(decodeCall(e.calls[5])).toMatchObject({ flags: 1 << 11, id: [7000, 7001] }); // one forward: stays an album
+    expect(decodeCall(e.calls[6]).id).toEqual([7000, 7001]);
     const multi = decodeCall(e.calls[4]).multi_media;
     expect(multi.map((m: any) => m.media.id.id)).toEqual(['61', '62']);
     expect(multi.map((m: any) => m.message)).toEqual(['آلبوم', '']);
@@ -493,12 +511,14 @@ describe('mirror: edits and deletes', () => {
     const { t, e } = await setup();
     await t.send('monshi', post({ message_id: 601, caption: 'a', document: { file_id: 'D', file_unique_id: 'd1' } }));
     e.respond('upload.saveFilePart', OK);
-    e.respond('messages.sendMedia', sentReply(e, 10));
+    staged(e, 10);
     await work(t);
+    e.calls.length = 0;
     await t.send('monshi', edited({ message_id: 601, caption: 'b', document: { file_id: 'D2', file_unique_id: 'd2' } }));
     e.respond('messages.editMessage', { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 0 });
     await work(t);
-    expect(e.methods().filter((m) => m !== 'upload.saveFilePart' && m !== 'messages.sendMedia')).toEqual(['messages.editMessage']);
+    expect(e.methods()).toEqual(['messages.editMessage']);
+    expect(decodeCall(e.calls[0])).toMatchObject({ id: 10, message: 'b', peer: { _: 'inputPeerChannel' } });
     expect(ownerTexts(t).at(-1)).toContain('رسانه را دستی');
   });
 
@@ -644,11 +664,11 @@ describe('mirror: existing posts', () => {
     const media = (id: string) => ({ _: 'messageMediaPhoto', flags: 1, photo: { _: 'photo', flags: 0, id, access_hash: '9', file_reference: [1], date: 1, sizes: [], dc_id: 1 } });
     e.respond('upload.saveFilePart', OK, OK, OK);
     e.respond('messages.uploadMedia', media('1'), media('2'), media('3'));
-    e.respond('messages.sendMultiMedia', sentReply(e, 100));
+    staged(e, 100, 7000, true);
     e.respond('messages.sendMessage', sentReply(e, 200));
     await work(t, Date.now() + ALBUM_WAIT_MS + 1000);
-    const sends = e.methods().filter((m) => m.startsWith('messages.send'));
-    expect(sends).toEqual(['messages.sendMultiMedia', 'messages.sendMessage']); // album (older) first
+    const sends = e.methods().filter((m) => m.startsWith('messages.send') || m === 'messages.forwardMessages');
+    expect(sends).toEqual(['messages.sendMultiMedia', 'messages.forwardMessages', 'messages.sendMessage']); // album (older) first
     expect(rows(t).every((x) => x.status === 'sent')).toBe(true);
 
     // run again: nothing new
@@ -681,24 +701,28 @@ describe('mirror: existing posts', () => {
 describe('mirror: review fixes', () => {
   const media = (id: string) => ({ _: 'messageMediaPhoto', flags: 1, photo: { _: 'photo', flags: 0, id, access_hash: '9' + id, file_reference: [1, 2, 3], date: 1, sizes: [], dc_id: 1 } });
 
-  /** Album 201+202 uploaded; its sendMultiMedia answer is lost (no answer queued) → the leader is left «sending». */
+  /** Album 201+202 uploaded and staged in Saved Messages; the forward's answer is lost (no answer queued) → the leader is left «sending». */
   async function albumSending() {
     const s = await setup();
     await s.t.send('monshi', post({ message_id: 201, media_group_id: 'G', caption: 'آلبوم', photo: [{ file_id: 'A', file_unique_id: 'a' }] }));
     await s.t.send('monshi', post({ message_id: 202, media_group_id: 'G', photo: [{ file_id: 'B', file_unique_id: 'b' }] }));
     s.e.respond('upload.saveFilePart', OK, OK);
     s.e.respond('messages.uploadMedia', media('61'), media('62'));
+    s.e.respond('messages.sendMultiMedia', sentReply(s.e, 7000));
     const at = Date.now() + ALBUM_WAIT_MS + 1000;
     await work(s.t, at);
     expect(rows(s.t).map((r) => r.status)).toEqual(['sending', 'pending']);
+    const multi = decodeCall(s.e.calls.find((c) => c.method === 'messages.sendMultiMedia')!).multi_media;
+    expect(multi.map((m: any) => m.media.id.id)).toEqual(['61', '62']);
     const first = decodeCall(s.e.calls.at(-1)!);
+    expect(s.e.calls.at(-1)!.method).toBe('messages.forwardMessages');
     s.e.calls.length = 0;
-    return { ...s, at, rids: first.multi_media.map((m: any) => m.random_id) };
+    return { ...s, at, rids: first.random_id };
   }
 
   it('a failed album fails as a whole: its other items are not published later on their own', async () => {
     const { t, e, at } = await albumSending();
-    e.respond('messages.sendMultiMedia', { _: 'rpc_error', error_code: 403, error_message: 'CHAT_WRITE_FORBIDDEN' });
+    e.respond('messages.forwardMessages', { _: 'rpc_error', error_code: 403, error_message: 'CHAT_WRITE_FORBIDDEN' });
     await work(t, at + 60_000);
     e.calls.length = 0;
     await work(t, at + 30 * 60_000);
@@ -711,12 +735,13 @@ describe('mirror: review fixes', () => {
   it('an album item that arrives while the album is being sent is not marked sent without being posted', async () => {
     const { t, e, at } = await albumSending();
     await t.send('monshi', post({ message_id: 203, media_group_id: 'G', photo: [{ file_id: 'C', file_unique_id: 'c' }] }));
-    e.respond('messages.sendMultiMedia', sentReply(e, 300));
+    e.respond('messages.forwardMessages', sentReply(e, 300));
+    e.respond('messages.deleteMessages', AFFECTED);
     await work(t, Date.now() + ALBUM_WAIT_MS + 60_000);
-    expect(e.methods()).toEqual(['messages.sendMultiMedia']);
+    expect(e.methods()).toEqual(['messages.forwardMessages', 'messages.deleteMessages']);
     expect(rows(t).map((r) => r.status)).toEqual(['sent', 'sent', 'pending']);
     e.respond('upload.saveFilePart', OK);
-    e.respond('messages.sendMedia', sentReply(e, 400));
+    staged(e, 400);
     await work(t, Date.now() + ALBUM_WAIT_MS + 120_000);
     expect(rows(t).map((r) => r.status)).toEqual(['sent', 'sent', 'sent']);
     expect(rows(t)[2].eitaa_msg_ids).toBe('[400]');
@@ -726,10 +751,12 @@ describe('mirror: review fixes', () => {
   it('an earlier album item arriving late does not restart a half-sent album with new random ids', async () => {
     const { t, e, rids } = await albumSending();
     await t.send('monshi', post({ message_id: 200, media_group_id: 'G', photo: [{ file_id: 'Z', file_unique_id: 'z' }] }));
-    e.respond('messages.sendMultiMedia', { _: 'rpc_error', error_code: 400, error_message: 'RANDOM_ID_DUPLICATE' });
+    e.respond('messages.forwardMessages', { _: 'rpc_error', error_code: 400, error_message: 'RANDOM_ID_DUPLICATE' });
+    e.respond('messages.deleteMessages', AFFECTED);
     await work(t, Date.now() + ALBUM_WAIT_MS + 60_000);
-    expect(e.methods()).toEqual(['messages.sendMultiMedia']);
-    expect(decodeCall(e.calls[0]).multi_media.map((m: any) => m.random_id)).toEqual(rids);
+    expect(e.methods()).toEqual(['messages.forwardMessages', 'messages.deleteMessages']);
+    expect(decodeCall(e.calls[0]).random_id).toEqual(rids);
+    expect(decodeCall(e.calls[0]).id).toEqual([7000, 7001]); // the same staged copies
     const st = Object.fromEntries(rows(t).map((r) => [r.tg_message_id, r.status]));
     expect(st).toEqual({ 200: 'pending', 201: 'sent', 202: 'sent' });
   });
@@ -738,10 +765,10 @@ describe('mirror: review fixes', () => {
     const { t, e } = await albumSending();
     await t.send('monshi', edited({ message_id: 202, media_group_id: 'G', caption: 'نو', photo: [{ file_id: 'B2', file_unique_id: 'b2' }] }));
     await work(t, Date.now()); // the album is backing off (its next try is 15 s away); the edit is due now
-    e.respond('messages.sendMultiMedia', sentReply(e, 300));
+    e.respond('messages.forwardMessages', sentReply(e, 300));
+    e.respond('messages.deleteMessages', AFFECTED);
     await work(t, Date.now() + 60_000);
-    const multi = decodeCall(e.calls.find((c) => c.method === 'messages.sendMultiMedia')!).multi_media;
-    expect(multi.map((m: any) => m.media?.id?.id)).toEqual(['61', '62']);
+    expect(decodeCall(e.calls.find((c) => c.method === 'messages.forwardMessages')!).id).toEqual([7000, 7001]);
     expect(rows(t).slice(0, 2).map((r) => r.status)).toEqual(['sent', 'sent']);
   });
 
@@ -821,12 +848,12 @@ describe('mirror: failed posts can be sent again', () => {
     expect(t.tg.of('forwardMessage')).toHaveLength(0);
     expect(rows(t)[0]).toMatchObject({ status: 'pending', attempts: 0, error: null, progress: JSON.stringify({ random_id: '1234567' }) });
     e.respond('upload.saveFilePart', OK);
-    e.respond('messages.sendMedia', sentReply(e, 278));
+    staged(e, 278);
     await work(t);
-    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia']);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'messages.forwardMessages', 'messages.deleteMessages']);
     expect(UPLOAD_ENDPOINTS).toContain(e.calls[0].url);
     expect(decodeCall(e.calls[0]).file_id).not.toBe('55'); // a fresh upload
-    expect(decodeCall(e.calls[1]).random_id).toBe('1234567');
+    expect(decodeCall(e.calls[2]).random_id).toEqual(['1234567']); // the channel message keeps its random_id
     expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[278]' });
     // sent: never again
     await t.send('monshi', textUpdate(OWNER, '/mirror_post 708'));
@@ -860,18 +887,20 @@ describe('mirror: uploads and the gateway instance', () => {
     const { t, e, net } = await setup();
     await t.send('monshi', post({ caption: 'c', photo: [{ file_id: 'P', file_unique_id: 'p' }] }));
     e.respond('upload.saveFilePart', OK, OK);
-    e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 500, error_message: 'INTERNAL_SERVER_ERROR10 part key: 0 filename: x.jpg_1.2.3.4' }, sentReply(e, 9));
+    e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 500, error_message: 'INTERNAL_SERVER_ERROR10 part key: 0 filename: x.jpg_1.2.3.4' }, sentReply(e, 7000));
+    e.respond('messages.forwardMessages', sentReply(e, 9));
+    e.respond('messages.deleteMessages', AFFECTED);
     await work(t);
     expect(t.tg.of('getFile')).toHaveLength(1);
     expect(net.downloads).toHaveLength(1); // the bytes are reused within the tick
-    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'upload.saveFilePart', 'messages.sendMedia']);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'upload.saveFilePart', 'messages.sendMedia', 'messages.forwardMessages', 'messages.deleteMessages']);
     const [p1, s1, p2, s2] = e.calls.map(decodeCall);
     expect(p2.file_id).not.toBe(p1.file_id);
     expect(s2.media.file.id).toBe(p2.file_id);
     expect(s2.random_id).toBe(s1.random_id);
     expect(e.calls[3].url).toBe(e.calls[2].url);
     expect(UPLOAD_ENDPOINTS).toContain(e.calls[3].url);
-    expect(rows(t)[0]).toMatchObject({ status: 'sent', attempts: 0 });
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', attempts: 0, eitaa_msg_ids: '[9]' });
   });
 
   it('after a failed send in an earlier tick the next attempt uploads again under a new file id', async () => {
@@ -879,7 +908,9 @@ describe('mirror: uploads and the gateway instance', () => {
     await t.send('monshi', post({ caption: 'c', photo: [{ file_id: 'P', file_unique_id: 'p' }] }));
     e.respond('upload.saveFilePart', OK, OK, OK);
     const lost = { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY' };
-    e.respond('messages.sendMedia', lost, lost, lost, sentReply(e, 9));
+    e.respond('messages.sendMedia', lost, lost, lost, sentReply(e, 7000));
+    e.respond('messages.forwardMessages', sentReply(e, 9));
+    e.respond('messages.deleteMessages', AFFECTED);
     await work(t);
     // 3 uploads in the tick, all lost → the row backs off with no upload kept
     expect(e.methods().filter((m) => m === 'upload.saveFilePart')).toHaveLength(3);
@@ -889,9 +920,8 @@ describe('mirror: uploads and the gateway instance', () => {
     await work(t, Date.now() + 60_000);
     const parts = e.calls.filter((c) => c.method === 'upload.saveFilePart').map(decodeCall);
     expect(new Set(parts.map((p) => p.file_id)).size).toBe(4);
-    const sends = e.calls.filter((c) => c.method === 'messages.sendMedia').map(decodeCall);
-    expect(new Set(sends.map((x) => x.random_id)).size).toBe(1);
-    expect(rows(t)[0].status).toBe('sent');
+    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(1);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[9]' });
   });
 
   it('an album item\'s uploadMedia goes to the upload host holding its parts', async () => {
@@ -973,5 +1003,87 @@ describe('/mirror_debug sizes (default)', () => {
     expect(report).toContain('✅ A5');
     expect(report).toContain('try 1:');
     expect(decodeCall(e.calls.at(-1)!).id).toEqual([1, 3, 6]);
+  });
+});
+
+describe('mirror: media staged in Saved Messages, then forwarded', () => {
+  const photo = (id: number) => post({ message_id: id, caption: 'عکس', photo: [{ file_id: 'P' + id, file_unique_id: 'p' + id }] });
+
+  it('drop_author refused → forwarded without it, the owner told once; later posts skip the refused try', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', photo(1));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 7000));
+    e.respond('messages.forwardMessages', { _: 'rpc_error', error_code: 400, error_message: 'FLAG_NOT_SUPPORTED' }, sentReply(e, 50));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t);
+    const fwds = e.calls.filter((c) => c.method === 'messages.forwardMessages').map(decodeCall);
+    expect(fwds.map((f) => f.flags)).toEqual([1 << 11, 0]);
+    expect(fwds[0].random_id).toEqual(fwds[1].random_id);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[50]' });
+    expect(ownerTexts(t).filter((x) => x.includes('بدون نام فرستنده'))).toHaveLength(1);
+    e.calls.length = 0;
+    await t.send('monshi', photo(2));
+    e.respond('upload.saveFilePart', OK);
+    staged(e, 51);
+    await work(t);
+    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages').map((c) => decodeCall(c).flags)).toEqual([0]);
+    expect(ownerTexts(t).filter((x) => x.includes('بدون نام فرستنده'))).toHaveLength(1);
+  });
+
+  it('a network error on the forward is not taken for a flag problem; the next tick forwards the same copy with the same random_id', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', photo(1));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 7000));
+    await work(t); // forward: no answer → network error
+    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(1);
+    expect(JSON.parse(rows(t)[0].progress).self_ids).toEqual([7000]);
+    const rid = decodeCall(e.calls.at(-1)!).random_id;
+    e.calls.length = 0;
+    e.respond('messages.forwardMessages', sentReply(e, 60));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t, Date.now() + 60_000);
+    expect(e.methods()).toEqual(['messages.forwardMessages', 'messages.deleteMessages']); // no new upload or staging
+    expect(decodeCall(e.calls[0])).toMatchObject({ flags: 1 << 11, id: [7000], random_id: rid });
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[60]' });
+  });
+
+  it('the staged copy is gone (MESSAGE_ID_INVALID) → staged again, forwarded with the same random_id', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', photo(1));
+    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('messages.sendMedia', sentReply(e, 7000), sentReply(e, 7100));
+    e.respond('messages.forwardMessages', { _: 'rpc_error', error_code: 400, error_message: 'MESSAGE_ID_INVALID' }, sentReply(e, 70));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1 });
+    expect(JSON.parse(rows(t)[0].progress).self_ids).toBeUndefined();
+    await work(t, Date.now() + 60_000);
+    const fwds = e.calls.filter((c) => c.method === 'messages.forwardMessages').map(decodeCall);
+    expect(fwds.map((f) => f.id)).toEqual([[7000], [7100]]);
+    expect(fwds[0].random_id).toEqual(fwds[1].random_id);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[70]' });
+  });
+
+  it('a Saved Messages copy that can\'t be deleted only warns', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', photo(1));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 7000));
+    e.respond('messages.forwardMessages', sentReply(e, 80));
+    e.respond('messages.deleteMessages', { _: 'rpc_error', error_code: 400, error_message: 'MESSAGE_DELETE_FORBIDDEN' });
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[80]' });
+    expect(ownerTexts(t).at(-1)).toContain('✅ پست در ایتا منتشر شد');
+  });
+
+  it('a text post still goes straight to the channel', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'فقط متن' }));
+    e.respond('messages.sendMessage', sentReply(e, 90));
+    await work(t);
+    expect(e.methods()).toEqual(['messages.sendMessage']);
+    expect(decodeCall(e.calls[0]).peer).toMatchObject({ _: 'inputPeerChannel' });
   });
 });

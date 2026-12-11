@@ -25,8 +25,8 @@ export const LEASE_MS = 120_000;
 export const MAX_ATTEMPTS = 6;
 /** Wall time one invocation may spend uploading (the fast poller's next customer poll waits for it). */
 export const SLICE_MS = 20_000;
-/** Kept for finishing a send: save «sending» + the send + a token refresh + save «sent» + the owner's notice. */
-export const FINISH_UNITS = 5;
+/** Kept for finishing a send: stage in Saved Messages + save + forward (+ its fallback) + save «sent» + delete the copy + the owner's notice. */
+export const FINISH_UNITS = 7;
 
 const backoff = (attempt: number): number => Math.min(15_000 * 2 ** (attempt - 1), 10 * 60_000);
 
@@ -42,7 +42,9 @@ interface Progress {
   random_id?: string;
   /** caption only: the file was too big for the bot */
   manual?: boolean;
-  album?: { items: number[]; random_ids: string[]; members: number[] };
+  /** the staged copy in the account's Saved Messages, forwarded to the channel from there */
+  self_ids?: number[];
+  album?: { items: number[]; random_ids: string[]; members: number[]; self_ids?: number[] };
   member_of?: number;
   /** the Eitaa channel id it was sent to (edits and deletes must go to that one) */
   eitaa?: string;
@@ -177,8 +179,9 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<R
     // at least one part per invocation, so a slow link still moves forward
     if (left(run) < 1 + FINISH_UNITS || (u.done > sliceStart && timeUp(run))) return 'paused';
     const chunk = bytes.subarray(u.done * size, (u.done + 1) * size);
-    // Eitaa's layer adds optional peer (flags.0, type Peer — so peerChannel, not inputPeerChannel) and totalFileSize (flags.1)
-    const extra = { flags: 1 | 2, peer: { _: 'peerChannel', channel_id: run.cfg.eitaa!.id }, totalFileSize: bytes.length };
+    // Eitaa's layer adds optional peer (flags.0, type Peer) and totalFileSize (flags.1); the file is first sent to our
+    // own Saved Messages (the way Eitaa accepts it — /mirror_debug), so the peer is our own user
+    const extra = { flags: 1 | 2, peer: { _: 'peerUser', user_id: run.s.me.id }, totalFileSize: bytes.length };
     const r = big
       ? await call(run.app, run.s, 'upload.saveBigFilePart', { file_id: u.file_id, file_part: u.done, file_total_parts: total, bytes: chunk, ...extra }, host)
       : await call(run.app, run.s, 'upload.saveFilePart', { file_id: u.file_id, file_part: u.done, bytes: chunk, ...extra }, host);
@@ -247,7 +250,8 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
   const prog = parseProgress(row.progress);
   try {
     let manual: 'too_big' | 'unsupported' | null = p.type === 'unsupported' ? 'unsupported' : tooBigToDownload(p) ? 'too_big' : null;
-    if (p.file && !manual && !prog.file) {
+    // staged already (a lost forward answer): no new upload, the same copy is forwarded again
+    if (p.file && !manual && !prog.file && !prog.self_ids) {
       const r = await uploadFile(run, p, prog);
       if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
       if (r === 'too_big') manual = 'too_big';
@@ -265,8 +269,26 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
     await db.save(row.id, { status: 'sending', progress: JSON.stringify(prog) }, nowMs(run));
     const t = textParams(run, p);
     const base = { flags: t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), message: t.message, random_id: prog.random_id, ...(t.entities ? { entities: t.entities } : {}) };
-    const r = manual || !p.file ? await send(run, 'messages.sendMessage', base) : await sendUploaded(run, row, p, prog, base);
-    const ids = r === null ? [null] : sentIds(r, [prog.random_id]);
+    let ids: (number | null)[];
+    if (manual || !p.file) {
+      const r = await send(run, 'messages.sendMessage', base);
+      ids = r === null ? [null] : sentIds(r, [prog.random_id]);
+    } else {
+      // media: staged in Saved Messages (the upload's proven path), then forwarded to the channel without the author
+      if (!prog.self_ids) {
+        const selfRid = randomLong();
+        const r = await sendUploaded(run, row, p, prog, { ...base, peer: SELF, random_id: selfRid });
+        const selfId = r ? sentIds(r, [selfRid])[0] : null;
+        if (!selfId) throw new EitaaError('staging: Saved Messages id unknown (' + (r?._ ?? 'duplicate') + ')');
+        prog.self_ids = [selfId];
+        delete prog.file;
+        delete prog.upload;
+        await db.save(row.id, { progress: JSON.stringify(prog) }, nowMs(run)); // before the forward: a retry forwards the same copy
+      }
+      const r = await forwardToChannel(run, prog.self_ids, [prog.random_id]);
+      ids = r === null ? [null] : sentIds(r, [prog.random_id]);
+      await deleteSelf(run, prog.self_ids);
+    }
     delete prog.upload;
     await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify(ids), progress: JSON.stringify(prog), lease_until: 0, error: null }, nowMs(run));
     if (manual) await tellOwner(run, manualNotice(p, manual, true), { deleteId: ids[0] ? row.id : undefined });
@@ -302,6 +324,65 @@ async function sendUploaded(run: Run, row: MirrorRow, p: MirrorPayload, prog: Pr
       const up = await uploadFile(run, p, prog);
       if (up === 'paused' || up === 'too_big') throw err;
       prog.file = up;
+    }
+  }
+}
+
+const SELF = { _: 'inputPeerSelf' };
+const DROP_AUTHOR = 1 << 11;
+export const K_NO_DROP_AUTHOR = 'mirror_no_drop_author';
+const NOT_A_FLAG_PROBLEM = /FLOOD_WAIT|Timeout|AbortError|NetworkError|network connection|fetch failed|HTTP 5\d\d|RANDOM_ID/;
+
+/**
+ * Forwards staged Saved Messages copies to the channel (one call: an album stays an album), with drop_author so no
+ * «forwarded from» header shows. random_ids are stored before the call: a retry can't post twice. If Eitaa refuses
+ * drop_author it is forwarded without it from then on, and the owner is told once.
+ */
+async function forwardToChannel(run: Run, selfIds: number[], randomIds: string[]): Promise<any | null> {
+  const noDrop = (await run.app.ctx.getState(K_NO_DROP_AUTHOR)) === '1';
+  const params = (flags: number) => ({ flags, from_peer: SELF, id: selfIds, random_id: randomIds, to_peer: eitaaPeer(run.cfg.eitaa!) });
+  console.log('↪️ [Mirror] forward ' + selfIds.join(',') + ' → channel' + (noDrop ? ' (with author)' : ''));
+  try {
+    return await send(run, 'messages.forwardMessages', params(noDrop ? 0 : DROP_AUTHOR));
+  } catch (err) {
+    const reason = errText(err);
+    // only an RPC refusal (an error code) can be about the flag; network trouble, floods and channel errors are not
+    if (noDrop || !/^[A-Z][A-Z0-9_]{3,}/.test(reason) || /^HTTP/.test(reason) || NOT_A_FLAG_PROBLEM.test(reason) || PERMANENT.test(reason)) throw err;
+    console.warn('⚠️ [Mirror] forward with drop_author refused (' + reason + '), forwarding without it');
+    const r = await send(run, 'messages.forwardMessages', params(0));
+    await run.app.ctx.setState(K_NO_DROP_AUTHOR, '1');
+    await tellOwner(run, 'ℹ️ ایتا «فوروارد بدون نام فرستنده» را قبول نکرد (' + reason + ')؛ از این به بعد پست‌های عکس/فایل در کانال ایتا با برچسب «فوروارد شده» منتشر می‌شوند.');
+    return r;
+  }
+}
+
+/** The staged copies are removed from Saved Messages; a failure only warns. */
+async function deleteSelf(run: Run, selfIds: number[]): Promise<void> {
+  if (left(run) < 2) return console.warn('⚠️ [Mirror] Saved Messages copies ' + selfIds.join(',') + ' kept (call budget)');
+  await call(run.app, run.s, 'messages.deleteMessages', { flags: 1, id: selfIds }).catch((err) =>
+    console.warn('⚠️ [Mirror] Saved Messages copies ' + selfIds.join(',') + ' not deleted: ' + errText(err)));
+}
+
+/** uploadMedia on the parts' upload host (to Saved Messages); lost parts → upload again under a new file id, in this tick. */
+async function uploadMediaSelf(run: Run, p: MirrorPayload, prog: Progress, file: Record<string, unknown>): Promise<Record<string, unknown>> {
+  for (let k = 1; ; k++) {
+    const host = uploadEndpoint(String(file.id));
+    console.log('📨 [Mirror] uploadMedia ' + p.message_id + ' → ' + hostOf(host) + ' file ' + file.id + ' (upload ' + k + ')');
+    try {
+      const m = await call(run.app, run.s, 'messages.uploadMedia', { peer: SELF, media: uploadedMedia(p, file) }, host);
+      const media = storedMedia(m);
+      if (!media) throw new EitaaError('uploadMedia: unexpected reply ' + m?._);
+      return media;
+    } catch (err) {
+      const reason = errText(err);
+      const path = prog.upload?.path;
+      delete prog.upload; // never the same file id again
+      if (!PARTS_LOST.test(reason) || k >= TICK_UPLOADS || left(run) < partCount(p.file?.file_size ?? 0) + FINISH_UNITS + 1 || timeUp(run)) throw err;
+      console.warn('🔁 [Mirror] ' + p.message_id + ': parts lost on ' + hostOf(host) + ' (' + reason.slice(0, 80) + '), uploading again');
+      prog.upload = { file_id: randomLong(), done: 0, ...(path ? { path } : {}) };
+      const up = await uploadFile(run, p, prog);
+      if (up === 'paused' || up === 'too_big') throw err;
+      file = up;
     }
   }
 }
@@ -350,14 +431,7 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
           if (r === 'too_big') prog.excluded = 'too_big';
           else {
             if (left(run) < 2 + FINISH_UNITS) return void (await db.save(leader.id, { lease_until: 0 }, nowMs(run)));
-            // on the parts' upload host (see uploadEndpoint); a failure means a fresh upload next time, never the same file id
-            const m = await call(run.app, run.s, 'messages.uploadMedia', { peer: eitaaPeer(run.cfg.eitaa!), media: uploadedMedia(p, r) }, uploadEndpoint(String(r.id))).catch((err) => {
-              delete prog.upload;
-              throw err;
-            });
-            const media = storedMedia(m);
-            if (!media) throw new EitaaError('uploadMedia: unexpected reply ' + m?._);
-            prog.media = media;
+            prog.media = await uploadMediaSelf(run, p, prog, r);
             delete prog.upload;
           }
         }
@@ -383,14 +457,24 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
         r = await send(run, 'messages.sendMessage', { flags: t.entFlag, peer, message: t.message, random_id: album.random_ids[0], ...(t.entities ? { entities: t.entities } : {}) });
       }
     } else {
-      const single = album.items.map((id, i) => {
-        const p = payloads.get(id)!;
-        const t = textParams(run, i === 0 && !p.text.trim() && excludedText ? excludedText : p);
-        return { _: 'inputSingleMedia', flags: t.entities ? 1 : 0, media: progs.get(id)!.media, random_id: album.random_ids[i], message: t.message, ...(t.entities ? { entities: t.entities } : {}) };
-      });
-      r = single.length === 1
-        ? await send(run, 'messages.sendMedia', { flags: single[0].flags ? 8 : 0, peer, media: single[0].media, message: single[0].message, random_id: single[0].random_id, ...(single[0].entities ? { entities: single[0].entities } : {}) })
-        : await send(run, 'messages.sendMultiMedia', { flags: 0, peer, multi_media: single });
+      if (!album.self_ids) {
+        // staged in Saved Messages as one album, then forwarded in one call (it stays grouped)
+        const selfRids = album.items.map(() => randomLong());
+        const single = album.items.map((id, i) => {
+          const p = payloads.get(id)!;
+          const t = textParams(run, i === 0 && !p.text.trim() && excludedText ? excludedText : p);
+          return { _: 'inputSingleMedia', flags: t.entities ? 1 : 0, media: progs.get(id)!.media, random_id: selfRids[i], message: t.message, ...(t.entities ? { entities: t.entities } : {}) };
+        });
+        const s = single.length === 1
+          ? await send(run, 'messages.sendMedia', { flags: single[0].flags ? 8 : 0, peer: SELF, media: single[0].media, message: single[0].message, random_id: single[0].random_id, ...(single[0].entities ? { entities: single[0].entities } : {}) })
+          : await send(run, 'messages.sendMultiMedia', { flags: 0, peer: SELF, multi_media: single });
+        const selfIds = s ? sentIds(s, selfRids) : [];
+        if (selfIds.length !== album.items.length || selfIds.some((x) => typeof x !== 'number')) throw new EitaaError('staging: Saved Messages ids unknown (' + (s?._ ?? 'duplicate') + ')');
+        album.self_ids = selfIds as number[];
+        await db.save(leader.id, { progress: JSON.stringify(lp) }, nowMs(run)); // before the forward: a retry forwards the same copies
+      }
+      r = await forwardToChannel(run, album.self_ids, album.random_ids);
+      await deleteSelf(run, album.self_ids);
     }
     const ids = r === undefined ? [] : r === null ? album.random_ids.map(() => null) : sentIds(r, album.random_ids);
     const idOf = new Map<number, (number | null)[]>();
@@ -495,9 +579,15 @@ async function failed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload
     delete prog.upload;
     delete prog.file;
   }
+  // the staged Saved Messages copy is gone (deleted by hand?): stage again instead of failing for good
+  const staleCopy = /MESSAGE_ID_INVALID|MESSAGE_EMPTY|MESSAGE_IDS_EMPTY/.test(reason) && (prog.self_ids || prog.album?.self_ids);
+  if (staleCopy) {
+    delete prog.self_ids;
+    if (prog.album) delete prog.album.self_ids;
+  }
   const attempts = row.attempts + 1;
   console.error('❌ [Mirror] ' + row.kind + ' ' + row.tg_message_id + ' attempt ' + attempts + ': ' + reason);
-  if (PERMANENT.test(reason) || attempts >= MAX_ATTEMPTS) {
+  if ((PERMANENT.test(reason) && !staleCopy) || attempts >= MAX_ATTEMPTS) {
     await run.db.save(row.id, { status: 'failed', attempts, error: reason, progress: JSON.stringify(prog), lease_until: 0 }, now);
     await tellOwner(run, '❌ ' + (row.kind === 'edit' ? 'ویرایش' : 'انتشار') + ' این پست در ایتا ناموفق بود.\nعلت: ' + reason + '\n' + hint(reason) + '\n' + postLink(p));
     return true;
