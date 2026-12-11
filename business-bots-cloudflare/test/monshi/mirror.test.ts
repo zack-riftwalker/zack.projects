@@ -288,6 +288,7 @@ describe('mirror: publishing on Eitaa', () => {
     expect(parts[0].bytes.length).toBe(PART_SIZE);
     expect(parts[1].bytes.length).toBe(700_000 - PART_SIZE);
     expect(parts[0].file_id).toBe(parts[1].file_id);
+    expect(parts[0]).toMatchObject({ flags: 3, peer: { _: 'peerChannel', channel_id: '4242' }, totalFileSize: '700000' });
     const send = decodeCall(e.calls[2]);
     expect(send.media).toMatchObject({ _: 'inputMediaUploadedPhoto', file: { _: 'inputFile', parts: 2, id: parts[0].file_id } });
     expect(send.message).toBe('عکس');
@@ -313,6 +314,7 @@ describe('mirror: publishing on Eitaa', () => {
     expect(parts.map((p) => p.file_part)).toEqual(Array.from({ length: 22 }, (_x, i) => i));
     expect(new Set(parts.map((p) => p.file_id)).size).toBe(1);
     expect(parts.every((p) => p.file_total_parts === 22)).toBe(true);
+    expect(parts.every((p) => p.flags === 3 && p.peer?.channel_id === '4242' && String(p.totalFileSize) === String(size))).toBe(true);
     expect(t.tg.of('getFile')).toHaveLength(1); // the file path is kept between invocations
     expect(net.downloads).toHaveLength(2);
     const send = decodeCall(e.calls.at(-1)!);

@@ -159,9 +159,11 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<R
     // at least one part per invocation, so a slow link still moves forward
     if (left(run) < 1 + FINISH_UNITS || (u.done > sliceStart && timeUp(run))) return 'paused';
     const chunk = bytes.subarray(u.done * PART_SIZE, (u.done + 1) * PART_SIZE);
+    // Eitaa's layer adds optional peer (flags.0, type Peer — so peerChannel, not inputPeerChannel) and totalFileSize (flags.1)
+    const extra = { flags: 1 | 2, peer: { _: 'peerChannel', channel_id: run.cfg.eitaa!.id }, totalFileSize: bytes.length };
     const r = big
-      ? await call(run.app, run.s, 'upload.saveBigFilePart', { file_id: u.file_id, file_part: u.done, file_total_parts: total, bytes: chunk, flags: 0 })
-      : await call(run.app, run.s, 'upload.saveFilePart', { file_id: u.file_id, file_part: u.done, bytes: chunk, flags: 0 });
+      ? await call(run.app, run.s, 'upload.saveBigFilePart', { file_id: u.file_id, file_part: u.done, file_total_parts: total, bytes: chunk, ...extra })
+      : await call(run.app, run.s, 'upload.saveFilePart', { file_id: u.file_id, file_part: u.done, bytes: chunk, ...extra });
     if (!(r === true || r?._ === 'boolTrue')) throw new EitaaError('upload part ' + u.done + ' refused: ' + (r?._ ?? r));
     u.done += 1;
   }
