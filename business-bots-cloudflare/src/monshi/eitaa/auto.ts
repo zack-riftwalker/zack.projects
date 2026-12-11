@@ -88,7 +88,7 @@ async function sendStored(app: MonshiApp, chatId: number, built: Built): Promise
  * Sends whatever the customer's message calls for. Returns the reason line for the owner's notification, or null when
  * the usual «پیام جدید» applies. Never throws: a failure is logged and the notification still goes out.
  * A chat paused because the owner stepped in still gets keyword replies (the customer asked on purpose), but nothing
- * else: no 24 h menu.
+ * else: no 24 h menu. A chat the owner stopped with the «💤» button gets nothing at all.
  */
 export async function autoReply(
   app: MonshiApp, state: AutoState | null,
@@ -99,6 +99,8 @@ export async function autoReply(
     if (!state || msg.type !== 'text' || !msg.text) return null;
     if (rules.isSensitive(msg.text, msg.type)) return null;
     const paused = rules.isChatPaused(msg.customer, app.apps.now());
+    // the owner's explicit «stop the bot for this chat» stops keyword replies too; only the automatic pause is bypassed
+    if (paused && (await rules.isChatStopped(app, msg.chatId))) return null;
 
     const plan: Planned[] = [];
     // every chat gets the menu with its first message, then again only after 24 h of quiet (owner's request)

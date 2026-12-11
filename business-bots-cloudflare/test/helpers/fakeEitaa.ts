@@ -24,7 +24,7 @@ export function fakeEitaa() {
     const method = Specs.API.methods.find((m) => m.id === id)?.method ?? 'unknown:' + id;
     calls.push({ method, token: outer.token, raw });
     let r = queues[method]?.shift();
-    if (typeof r === 'function') r = r(); // a responder can act (e.g. change the DB) mid-call
+    if (typeof r === 'function') r = await r(); // a responder can act (e.g. change the DB, run a poll) mid-call
     if (!r) throw new Error('fakeEitaa: no response queued for ' + method);
     return new Response(encode(r));
   }) as typeof fetch;

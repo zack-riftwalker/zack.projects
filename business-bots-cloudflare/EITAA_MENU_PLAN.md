@@ -260,6 +260,9 @@ Why: a customer got the menu, the owner replied by hand in the Eitaa app (4 h ma
   - The echo check runs first, so the bot's own replies (and Telegram bridge replies) never count as commands. Known limitation: the owner repeating the same text in the same chat within 10 minutes is taken for an echo (existing `hasRecentOutText` rule).
   - Budget: the owner path plus one command reply is about 13 units, within the existing per-message budget (`AUTO_REPLY_UNITS` unchanged). The poll loads the store when there is a customer message or a short (≤ 3-word) owner message.
 
+- **Explicit stop ≠ automatic pause** (review fix). The «💤 توقف ۴ساعته ربات برای این چت» button (`pause_chat:`) calls `rules.stopChat`. This sets the same pause plus an `app_state` marker `chat_stop:<chatId>` holding its own end time. While the marker is in force, customer keywords get no reply. Owner-typed keyword commands still work, because the owner is asking directly. The owner typing afterwards does not shorten the stop. `/resume_chat` and the resume button call `rules.resumeChat`, which clears both. An expired marker is deleted when it is next read. No migration.
+- **Bridge replies are stored before the send** (review fix). `replyToEitaa` and the FAQ quick-send save the `owner` row under a placeholder id before `sendEitaaText`, then set the real id. A failed send removes the row. An echo the poll sees mid-send then matches the stored text, so it can't be taken for an owner keyword command.
+
 ## 3. Owner controls (milestone E3)
 
 In the Monshi settings hub (`src/monshi/handlers/admin.ts`, next to `greetingView`), add a view `'📗 منوی ایتا'` (`st_eitaa_menu`):

@@ -150,7 +150,7 @@ export async function cmdResumeChat(ctx: MonshiCtx): Promise<void> {
     await ctx.reply('❌ مشتری‌ای با این مشخصات پیدا نشد.');
     return;
   }
-  await ctx.app.db.setChatPause(customer.chat_id, null);
+  await rules.resumeChat(ctx.app, customer.chat_id);
   await ctx.reply(`▶️ پاسخ خودکار برای چت «${labelOf(customer)}» دوباره فعال شد.`);
 }
 
@@ -316,13 +316,13 @@ export const onHubCallback = adminGuard(async (ctx) => {
     return safeEdit(ctx, v.text, v.markup);
   }
   if (data.startsWith('resume_chat:')) {
-    await app.db.setChatPause(parseInt(data.split(':', 2)[1], 10), null);
+    await rules.resumeChat(app, parseInt(data.split(':', 2)[1], 10));
     const v = await pausedChatsView(app);
     return safeEdit(ctx, v.text, v.markup);
   }
   if (data.startsWith('pause_chat:')) {
-    // from the button on a handoff notification — the bot steps away from this chat for a while
-    await rules.pauseChat(app, parseInt(data.split(':', 2)[1], 10));
+    // from the button on a handoff notification — the bot steps away from this chat for a while, keywords included
+    await rules.stopChat(app, parseInt(data.split(':', 2)[1], 10));
     await ctx.answerCallbackQuery({ text: 'ربات برای این چت متوقف شد 💤' });
     try {
       await ctx.editMessageReplyMarkup({ reply_markup: undefined });

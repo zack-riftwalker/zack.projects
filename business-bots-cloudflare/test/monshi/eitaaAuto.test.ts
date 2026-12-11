@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { budgets, makeTestEnv, OWNER, type TestEnv } from '../helpers/env';
-import { textUpdate } from '../helpers/updates';
+import { callbackUpdate, textUpdate } from '../helpers/updates';
 import { one, q } from '../helpers/seed';
 import { decodeCall, difference, fakeEitaa as eitaaFake, eMsg, eUser, peerUser, state } from '../helpers/fakeEitaa';
 
@@ -649,5 +649,105 @@ describe('Eitaa: the owner types a keyword in a customer chat', () => {
     expect(notifs(t)).toHaveLength(2); // the customer messages, each once
     const out = sends(e).map((s) => s.message);
     expect(out.filter((m) => m.includes('📦 GPT Plus'))).toHaveLength(1); // the owner «2»
+  });
+});
+
+describe('Eitaa: review fixes', () => {
+  const pausedCustomer = (t: TestEnv) =>
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER);
+
+  it('a bridge reply «2» whose echo is polled before the send returns is not taken for an owner keyword', async () => {
+    const { t, e } = await setup();
+    incoming(e, [[1, 'سلام']]);
+    ack(e, 50);
+    await t.cron(); // the menu
+    const notif = one(t.monshiDb, 'SELECT message_id FROM notify_links WHERE recipient_chat_id = ?', OWNER.id).message_id;
+    let rowsAtEcho: any[] = [];
+    e.respond('messages.sendMessage', async () => {
+      // the fast poller sees the echo while the bridge is still waiting for Eitaa
+      rowsAtEcho = q(t.monshiDb, "SELECT telegram_message_id AS mid, text FROM messages WHERE direction = 'owner'");
+      e.respond('updates.getDifference', difference(++pts, [eMsg(88, peerUser(CUSTOMER), '2', true)], [eUser(CUSTOMER, 'علی', 'ali_e')]));
+      await pollEitaa(t.apps().monshi!);
+      return { _: 'updateShortSentMessage', flags: 2, id: 88, pts: 1, pts_count: 1, date: 1 };
+    });
+    const upd = textUpdate(OWNER, '2');
+    upd.message.reply_to_message = { message_id: notif, date: 0, chat: { id: OWNER.id, type: 'private' } };
+    await t.send('monshi', upd);
+    expect(rowsAtEcho).toHaveLength(1);
+    expect(rowsAtEcho[0].mid).toBeLessThan(0); // stored before the send
+    expect(sends(e)).toHaveLength(2); // the menu and the bridge reply, no product card
+    expect(sends(e)[1].message).toBe('2');
+    expect(q(t.monshiDb, "SELECT telegram_message_id AS mid FROM messages WHERE direction = 'owner'")).toEqual([{ mid: 88 }]);
+  });
+
+  it('a failed bridge send leaves no owner row', async () => {
+    const { t, e } = await setup({ auto: false });
+    incoming(e, [[1, 'سلام']]);
+    await t.cron();
+    const notif = one(t.monshiDb, 'SELECT message_id FROM notify_links WHERE recipient_chat_id = ?', OWNER.id).message_id;
+    e.respond('messages.sendMessage', { _: 'rpc_error', error_code: 400, error_message: 'MESSAGE_EMPTY' });
+    const upd = textUpdate(OWNER, 'جواب');
+    upd.message.reply_to_message = { message_id: notif, date: 0, chat: { id: OWNER.id, type: 'private' } };
+    await t.send('monshi', upd);
+    expect(q(t.monshiDb, "SELECT 1 FROM messages WHERE direction = 'owner'")).toHaveLength(0);
+    expect(t.tg.texts(OWNER.id).some((x) => x.includes('نرسید'))).toBe(true);
+  });
+
+  it('the «💤» stop button stops keyword replies too; the owner\'s own keyword still works; resume ends it', async () => {
+    const { t, e } = await setup();
+    pausedCustomer(t); menuSentRecently(t);
+    await t.send('monshi', callbackUpdate(OWNER, 'pause_chat:' + -CUSTOMER));
+    expect(ownerPaused(t)).toBeTruthy();
+    incoming(e, [[1, '2']]);
+    await t.cron();
+    expect(sends(e)).toHaveLength(0);
+    expect(notifs(t)[0]).toContain('پیام جدید');
+    // the owner typing a keyword is a direct request: answered
+    e.respond('updates.getDifference', difference(++pts, [eMsg(2, peerUser(CUSTOMER), '1', true)], [eUser(CUSTOMER, 'علی', 'ali_e')]));
+    ack(e, 3);
+    await t.cron();
+    expect(sends(e)).toHaveLength(1);
+    // the owner typing by hand afterwards does not turn the stop into the soft pause
+    e.respond('updates.getDifference', difference(++pts, [eMsg(4, peerUser(CUSTOMER), 'سلام، در خدمتم', true)]));
+    await t.cron();
+    incoming(e, [[5, 'قیمت']]);
+    await t.cron();
+    expect(sends(e)).toHaveLength(1);
+    // resume → keywords answered again, and a later automatic pause is the soft one
+    await t.send('monshi', callbackUpdate(OWNER, 'resume_chat:' + -CUSTOMER));
+    expect(ownerPaused(t)).toBeNull();
+    expect(q(t.monshiDb, "SELECT 1 FROM app_state WHERE key LIKE 'chat_stop:%'")).toHaveLength(0);
+    e.respond('updates.getDifference', difference(++pts, [eMsg(6, peerUser(CUSTOMER), 'یه لحظه', true)]));
+    await t.cron();
+    expect(ownerPaused(t)).toBeTruthy();
+    incoming(e, [[7, 'قیمت']]);
+    ack(e, 8);
+    await t.cron();
+    expect(sends(e)).toHaveLength(2);
+    expect(sends(e)[1].message).toContain('🛍 محصولات امروز');
+  });
+
+  it('an expired stop no longer blocks keywords during a later automatic pause, and its marker is removed', async () => {
+    const { t, e } = await setup();
+    pausedCustomer(t); menuSentRecently(t);
+    q(t.monshiDb, "INSERT INTO app_state (key, value) VALUES (?, '2000-01-01T00:00:00.000000+00:00')", 'chat_stop:' + -CUSTOMER);
+    q(t.monshiDb, "UPDATE customers SET automation_paused_until = '2999-01-01T00:00:00.000000+00:00' WHERE chat_id = ?", -CUSTOMER);
+    incoming(e, [[1, '2']]);
+    ack(e, 50);
+    await t.cron();
+    expect(sends(e)).toHaveLength(1);
+    expect(q(t.monshiDb, "SELECT 1 FROM app_state WHERE key LIKE 'chat_stop:%'")).toHaveLength(0);
+  });
+
+  it('/resume_chat also ends a stop', async () => {
+    const { t, e } = await setup();
+    pausedCustomer(t); menuSentRecently(t);
+    await t.send('monshi', callbackUpdate(OWNER, 'pause_chat:' + -CUSTOMER));
+    await t.send('monshi', textUpdate(OWNER, '/resume_chat ' + -CUSTOMER));
+    expect(q(t.monshiDb, "SELECT 1 FROM app_state WHERE key LIKE 'chat_stop:%'")).toHaveLength(0);
+    incoming(e, [[1, '2']]);
+    ack(e, 50);
+    await t.cron();
+    expect(sends(e)).toHaveLength(1);
   });
 });

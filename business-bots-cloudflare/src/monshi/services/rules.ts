@@ -49,11 +49,38 @@ export function isChatPaused(customer: CustomerRow | null | undefined, now: Date
   return now.getTime() < Date.parse(customer.automation_paused_until);
 }
 
-/** Temporary pause of auto-replies after the owner steps in manually. */
-export async function pauseChat(app: MonshiApp, chatId: number): Promise<void> {
+/** Temporary pause of auto-replies after the owner steps in manually. Returns the pause end (ISO). */
+export async function pauseChat(app: MonshiApp, chatId: number): Promise<string> {
   const hours = parseInt((await app.ctx.getSetting('manual_pause_hours')) || '4', 10);
-  const until = new Date(app.apps.now().getTime() + hours * 3600 * 1000);
-  await app.db.setChatPause(chatId, utcIsoNow(until));
+  const until = utcIsoNow(new Date(app.apps.now().getTime() + hours * 3600 * 1000));
+  await app.db.setChatPause(chatId, until);
+  return until;
+}
+
+/**
+ * The owner's explicit «💤 stop the bot for this chat» button. Same pause as above, plus an app_state marker so the
+ * Eitaa keyword bypass (EITAA_MENU_PLAN.md §2.4) does not apply: an explicit stop stops keyword replies too.
+ * The marker keeps its own end, so the owner typing afterwards (which re-pauses) does not turn it into a soft pause.
+ */
+const stopKey = (chatId: number) => 'chat_stop:' + chatId;
+
+export async function stopChat(app: MonshiApp, chatId: number): Promise<void> {
+  await app.ctx.setState(stopKey(chatId), await pauseChat(app, chatId));
+}
+
+/** Ends both the pause and an explicit stop (the resume buttons / /resume_chat). */
+export async function resumeChat(app: MonshiApp, chatId: number): Promise<void> {
+  await app.db.setChatPause(chatId, null);
+  if (await app.ctx.getState(stopKey(chatId))) await app.ctx.deleteState(stopKey(chatId));
+}
+
+/** Is an explicit stop in force? An expired marker is removed. */
+export async function isChatStopped(app: MonshiApp, chatId: number): Promise<boolean> {
+  const until = await app.ctx.getState(stopKey(chatId));
+  if (!until) return false;
+  if (app.apps.now().getTime() < Date.parse(until)) return true;
+  await app.ctx.deleteState(stopKey(chatId)).catch(() => {});
+  return false;
 }
 
 /** Has the same auto-reply gone to this chat within the cooldown (default 1 h)? */
