@@ -1,3 +1,4 @@
+import type { MonshiApp } from '../../apps';
 import type { FaqRow } from '../db';
 import { normalizeText } from '../normalize';
 
@@ -71,4 +72,25 @@ export function topMatches(text: string | null | undefined, faqs: FaqRow[], k = 
     .sort((a, b) => b.score - a.score)
     .slice(0, k)
     .map((c) => c.faq);
+}
+
+// Warning when every keyword is generic (price/cost/…): such an FAQ never matches by keyword
+// and is answered only via Gemini or the exact question text
+const ALL_GENERIC_WARNING =
+  '\n\n⚠️ همه کلیدواژه‌ها عمومی‌اند (مثل «قیمت»، «هزینه»). این FAQ از مسیر ' +
+  'کلیدواژه‌ای تطبیق نمی‌خورد؛ یک کلیدواژه اختصاصی محصول (مثل «جمینای») اضافه کن.';
+
+export function keywordsWarning(keywords: string): string {
+  if (keywords.trim() && !hasSpecificKeyword(keywords)) return ALL_GENERIC_WARNING;
+  return '';
+}
+
+/**
+ * The single path that creates an FAQ (/faq_add wizard, «unanswered → FAQ», approved /faq_learn suggestions):
+ * enabled, no embedding yet (computed lazily by the Gemini selector), FAQ cache invalidated.
+ */
+export async function saveNewFaq(app: MonshiApp, question: string, answer: string, keywords: string): Promise<number> {
+  const faqId = await app.db.addFaq(question, answer, keywords);
+  app.ctx.invalidateFaqs();
+  return faqId;
 }

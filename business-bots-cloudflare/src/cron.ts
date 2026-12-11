@@ -5,6 +5,8 @@ import { tehranParts, utcIsoNow } from './lib/time';
 import { processBroadcastBatch } from './store/broadcast';
 import { notifyAll } from './monshi/handlers/common';
 import { buildDigest } from './monshi/services/digest';
+import { runFaqLearnTick } from './monshi/services/faqLearn';
+import { announceFaqLearn } from './monshi/handlers/faqLearnAdmin';
 import { pollEitaa } from './monshi/eitaa/poll';
 import { fastPollerAlive } from './monshi/eitaa/poller';
 import { checkStalledOrders, sendCartReminders, sendReminders } from './store/scheduler';
@@ -82,6 +84,15 @@ export async function runCron(env: Env, now: Date = new Date(), deps: Deps = {})
       const { text, markup } = await buildDigest(monshi);
       await notifyAll(monshi, text, markup, 'reports');
       await monshi.ctx.setState('last_digest_day', t.day);
+    });
+  }
+
+  // Monshi /faq_learn: one bounded step of the running job (at most one Gemini call), then tell the owner when it ends
+  if (apps.monshi) {
+    const monshi = apps.monshi;
+    await guarded('faq-learn', async () => {
+      const result = await runFaqLearnTick(monshi);
+      if (result) await announceFaqLearn(monshi, result);
     });
   }
 

@@ -142,13 +142,13 @@ export async function activeGenerationModel(app: MonshiApp): Promise<string> {
   return app.apps.now().getTime() < until ? FALLBACK_GENERATION_MODEL : GENERATION_MODEL;
 }
 
-async function post(app: MonshiApp, path: string, body: unknown): Promise<any> {
+async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
   app.apps.budget.take();
   const res = await app.apps.fetch(BASE_URL + path, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': app.cfg.geminiKey! },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error('Gemini HTTP ' + res.status);
   return res.json();
@@ -276,4 +276,21 @@ export async function getDecision(
   }
   const faq = decision.faq_id !== null ? candidates.find((c) => c.id === decision.faq_id) ?? null : null;
   return { decision, faq, candidates };
+}
+
+/**
+ * One structured-output generation call for FAQ learning (not the customer path): exactly one HTTP call to `model`,
+ * no in-call retry and no circuit-breaker side effects — the learning job retries on a later cron tick and picks
+ * the fallback model itself. Returns the model's raw JSON text.
+ */
+export async function generateJsonText(
+  app: MonshiApp, model: string, systemPrompt: string, prompt: string, schema: unknown, timeoutMs: number,
+): Promise<string> {
+  const data = await post(app, `/models/${model}:generateContent`, {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.2, responseJsonSchema: schema },
+  }, timeoutMs);
+  const parts = data?.candidates?.[0]?.content?.parts ?? [];
+  return parts.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('');
 }

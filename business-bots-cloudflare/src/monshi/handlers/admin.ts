@@ -107,6 +107,7 @@ export const HELP_TEXT =
   '/resume_chat <آیدی یا @یوزرنیم> /set_cooldown <ساعت> /unanswered /stats /digest\n' +
   '/customer <آیدی یا @یوزرنیم> — کارت مشتری (سابقه خرید + آخرین پیام‌ها)\n' +
   '/faq_list /faq_add /faq_edit <شماره> /faq_disable <شماره> /faq_enable <شماره>\n' +
+  '/faq_learn [روز] — پیشنهاد FAQ از گفت‌وگوهای اخیر (پیش‌فرض ۳۰ روز)؛ /faq_review — بررسی پیشنهادها\n' +
   '/order_add /orders\n' +
   '/gemini_status /gemini_toggle /set_threshold faq|handoff <عدد>\n' +
   '/eitaa — اتصال منشی به ایتا\n' +

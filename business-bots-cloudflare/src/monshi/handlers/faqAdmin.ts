@@ -1,28 +1,18 @@
 /** FAQ store management from inside Telegram — add, edit, enable/disable. */
 import { Markup } from '../../lib/markup';
 import type { FaqRow } from '../db';
-import { hasSpecificKeyword } from '../services/faq';
+import { keywordsWarning, saveNewFaq } from '../services/faq';
 import { looksPrivate } from '../services/rules';
 import type { MonshiCtx } from '../types';
 import { adminGuard, cancelButton, clearWizardStates, commandArgs, safeEdit } from './common';
+import { approveEditedCandidate, candidateAnswerPrompt, candidateKeywordsPrompt, KEEP } from './faqLearnAdmin';
 
 const MAX_LIST_ITEMS = 20;
-
-// Warning when every keyword is generic (price/cost/…): such an FAQ never matches by keyword
-// and is answered only via Gemini or the exact question text
-const ALL_GENERIC_WARNING =
-  '\n\n⚠️ همه کلیدواژه‌ها عمومی‌اند (مثل «قیمت»، «هزینه»). این FAQ از مسیر ' +
-  'کلیدواژه‌ای تطبیق نمی‌خورد؛ یک کلیدواژه اختصاصی محصول (مثل «جمینای») اضافه کن.';
 
 const KEYWORDS_PROMPT =
   '۳) کلیدواژه‌های تشخیص این سوال را با ویرگول جدا بنویس.\n' +
   'مثال: قیمت, هزینه, چند تومن\n' +
   '(اگر می‌خوای فقط با خود متن سوال تشخیص داده بشه، بنویس: -)';
-
-function keywordsWarning(keywords: string): string {
-  if (keywords.trim() && !hasSpecificKeyword(keywords)) return ALL_GENERIC_WARNING;
-  return '';
-}
 
 function faqSummary(f: FaqRow): string {
   const status = f.enabled ? '✅' : '🚫';
@@ -203,22 +193,31 @@ export async function onFaqFreeText(ctx: MonshiCtx): Promise<boolean> {
   const wizard = ctx.session.faq_wizard;
   if (wizard) {
     const { step, data } = wizard;
+    // editing a /faq_learn suggestion: «.» keeps the suggested text
+    const fromCandidate = typeof data._candidate_id === 'number';
     if (step === 'question') {
-      data.question = text;
+      data.question = fromCandidate && text === KEEP ? data._suggested.question : text;
       wizard.step = 'answer';
-      await ctx.reply('۲) حالا متن جوابی که باید فرستاده شود را بنویس:', cancelButton());
+      await ctx.reply(
+        fromCandidate ? candidateAnswerPrompt(data._suggested.answer) : '۲) حالا متن جوابی که باید فرستاده شود را بنویس:',
+        cancelButton(),
+      );
       return true;
     }
     if (step === 'answer') {
-      data.answer = text;
+      data.answer = fromCandidate && text === KEEP ? data._suggested.answer : text;
       wizard.step = 'keywords';
-      await ctx.reply(KEYWORDS_PROMPT, cancelButton());
+      await ctx.reply(fromCandidate ? candidateKeywordsPrompt(data._suggested.keywords) : KEYWORDS_PROMPT, cancelButton());
       return true;
     }
     if (step === 'keywords') {
-      const keywords = text === '-' ? '' : text;
-      const faqId = await app.db.addFaq(data.question, data.answer, keywords);
-      app.ctx.invalidateFaqs();
+      const keywords = text === '-' ? '' : fromCandidate && text === KEEP ? data._suggested.keywords : text;
+      if (fromCandidate) {
+        delete ctx.session.faq_wizard;
+        await approveEditedCandidate(ctx, data._candidate_id, data.question, data.answer, keywords);
+        return true;
+      }
+      const faqId = await saveNewFaq(app, data.question, data.answer, keywords);
       if (data._unanswered_id) await app.db.resolveUnanswered(data._unanswered_id);
       delete ctx.session.faq_wizard;
       await ctx.reply(

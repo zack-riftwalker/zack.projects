@@ -9,6 +9,7 @@ import { onBusinessConnection, onBusinessMessage } from './handlers/business';
 import { onNotifyStart, onWizardCancel } from './handlers/common';
 import * as replyBridge from './handlers/replyBridge';
 import * as faqAdmin from './handlers/faqAdmin';
+import * as faqLearnAdmin from './handlers/faqLearnAdmin';
 import * as orderAdmin from './handlers/orderAdmin';
 import * as eitaaAdmin from './handlers/eitaaAdmin';
 import type { MonshiCtx, MonshiSession } from './types';
@@ -94,6 +95,8 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
     ['faq_edit', faqAdmin.cmdFaqEdit],
     ['faq_disable', faqAdmin.cmdFaqDisable],
     ['faq_enable', faqAdmin.cmdFaqEnable],
+    ['faq_learn', faqLearnAdmin.cmdFaqLearn],
+    ['faq_review', faqLearnAdmin.cmdFaqReview],
     ['cancel', faqAdmin.cmdCancel],
     ['order_add', orderAdmin.cmdOrderAdd],
     ['orders', orderAdmin.cmdOrders],
@@ -116,6 +119,7 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
   // Inline buttons (each handler is admin-guarded except the delivery button which checks itself)
   bot.callbackQuery(/^(hday|hset|hcustom|hback|hdone)/, admin.onHoursCallback);
   bot.callbackQuery(/^(fq_|utofaq:|utofaq_own:)/, faqAdmin.onFaqCallback);
+  bot.callbackQuery(/^fl_(ok|ed|no|nx):/, faqLearnAdmin.onFaqLearnCallback);
   bot.callbackQuery(/^ord_/, orderAdmin.onOrderCallback);
   // «✅ تحویل شد» under the preparing message in the customer chat (the admin check is inside the handler)
   bot.callbackQuery(/^orddlv:/, bridge.onDeliveryCallback);

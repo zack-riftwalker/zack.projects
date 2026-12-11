@@ -18,6 +18,12 @@ export interface OrderRow {
   business_connection_id: string | null; note: string | null; external_order_id: number | null;
   created_at: string; updated_at: string;
 }
+export interface FaqCandidateRow {
+  id: number; question: string; answer: string; keywords: string | null; frequency: number; contains_price: number;
+  status: string; faq_id: number | null; created_at: string; updated_at: string;
+}
+/** A stored message as the FAQ-learning job reads it (read-only; text rows of customers and the owner). */
+export interface LearnMessageRow { id: number; chat_id: number; direction: string; text: string; received_at: string }
 export interface MessageRow { direction: string; text: string | null; message_type: string | null }
 export interface UnansweredRow { id: number; chat_id: number; text: string; normalized_text: string; count: number; last_seen_at: string; status: string; last_message_row_id?: number | null }
 
@@ -362,6 +368,100 @@ export class MonshiDb {
 
   async incrementFaqHit(faqId: number): Promise<void> {
     await this.q('UPDATE faqs SET hit_count = hit_count + 1 WHERE id = ?', faqId).run();
+  }
+
+  // ── faq_candidates (/faq_learn suggestions) ─────────────────────────────
+  /**
+   * One page of text messages (customer + owner, never the bot's own) received since `sinceIso`, ordered by
+   * (chat_id, id) after the cursor. Read-only.
+   */
+  async getLearnMessages(sinceIso: string, afterChat: number, afterId: number, limit: number): Promise<LearnMessageRow[]> {
+    return (await this.q(
+      "SELECT id, chat_id, direction, text, received_at FROM messages WHERE direction IN ('in', 'owner') AND message_type = 'text' " +
+        "AND text IS NOT NULL AND text <> '' AND received_at >= ? AND (chat_id > ? OR (chat_id = ? AND id > ?)) ORDER BY chat_id, id LIMIT ?",
+      sinceIso, afterChat, afterChat, afterId, limit,
+    ).all<LearnMessageRow>()).results;
+  }
+
+  /** Questions of every reviewable candidate (any review status: a rejected suggestion is not suggested again). */
+  async getReviewedCandidateQuestions(): Promise<string[]> {
+    return (await this.q(
+      "SELECT question FROM faq_candidates WHERE status IN ('pending', 'approving', 'approved', 'rejected')",
+    ).all<{ question: string }>()).results.map((r) => r.question);
+  }
+
+  /** Intermediate (per-batch) suggestions of the running /faq_learn job, oldest first. */
+  async getRawFaqCandidates(limit: number): Promise<FaqCandidateRow[]> {
+    return (await this.q("SELECT * FROM faq_candidates WHERE status = 'raw' ORDER BY id LIMIT ?", limit).all<FaqCandidateRow>()).results;
+  }
+
+  /** Leftover intermediate rows of an earlier, unfinished job are set aside (kept, never reviewed). */
+  async discardRawFaqCandidates(): Promise<void> {
+    await this.q("UPDATE faq_candidates SET status = 'stale', updated_at = ? WHERE status = 'raw'", utcIsoNow()).run();
+  }
+
+  /**
+   * Inserts candidates with `status` (one statement, a JSON array parameter) and writes the job state in the same
+   * D1 batch — a transaction, so a retried tick never inserts them twice. `closeRaw` also retires the job's
+   * intermediate rows (raw → merged) in that transaction.
+   */
+  async writeFaqCandidatesWithState(
+    rows: { question: string; answer: string; keywords: string; frequency: number; contains_price: boolean }[],
+    status: 'raw' | 'pending', stateKey: string, stateValue: string, closeRaw = false,
+  ): Promise<void> {
+    const now = utcIsoNow();
+    const stmts: Stmt[] = [];
+    if (closeRaw) stmts.push(this.q("UPDATE faq_candidates SET status = 'merged', updated_at = ? WHERE status = 'raw'", now));
+    if (rows.length) {
+      const json = JSON.stringify(rows.map((r) => ({ q: r.question, a: r.answer, k: r.keywords, f: r.frequency, p: r.contains_price ? 1 : 0 })));
+      stmts.push(this.q(
+        'INSERT INTO faq_candidates (question, answer, keywords, frequency, contains_price, status, created_at, updated_at) ' +
+          "SELECT json_extract(value, '$.q'), json_extract(value, '$.a'), json_extract(value, '$.k'), json_extract(value, '$.f'), " +
+          "json_extract(value, '$.p'), ?, ?, ? FROM json_each(?) ORDER BY CAST(key AS INTEGER)",
+        status, now, now, json,
+      ));
+    }
+    stmts.push(this.q(
+      'INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      stateKey, stateValue, new Date().toISOString(),
+    ));
+    await this.db.batch(stmts);
+  }
+
+  async getFaqCandidate(id: number): Promise<FaqCandidateRow | null> {
+    return this.q('SELECT * FROM faq_candidates WHERE id = ?', id).first();
+  }
+
+  /** The next pending candidate after `afterId` (wrapping to the first), plus how many are pending. */
+  async nextPendingCandidate(afterId = 0): Promise<{ row: FaqCandidateRow | null; pending: number }> {
+    const [next, first, count] = await this.db.batch([
+      this.q("SELECT * FROM faq_candidates WHERE status = 'pending' AND id > ? ORDER BY id LIMIT 1", afterId),
+      this.q("SELECT * FROM faq_candidates WHERE status = 'pending' ORDER BY id LIMIT 1"),
+      this.q("SELECT COUNT(*) AS n FROM faq_candidates WHERE status = 'pending'"),
+    ]);
+    const row = (next.results[0] ?? first.results[0] ?? null) as FaqCandidateRow | null;
+    return { row, pending: Number((count.results[0] as any)?.n ?? 0) };
+  }
+
+  /** pending → approving; true only for the one caller that wins (a double tap never adds the FAQ twice). */
+  async claimFaqCandidate(id: number): Promise<boolean> {
+    const r = await this.q("UPDATE faq_candidates SET status = 'approving', updated_at = ? WHERE id = ? AND status = 'pending'", utcIsoNow(), id).run();
+    return r.meta.changes === 1;
+  }
+
+  async finishFaqCandidate(id: number, faqId: number): Promise<void> {
+    await this.q("UPDATE faq_candidates SET status = 'approved', faq_id = ?, updated_at = ? WHERE id = ? AND status = 'approving'", faqId, utcIsoNow(), id).run();
+  }
+
+  /** Back to pending after a failed approval. */
+  async releaseFaqCandidate(id: number): Promise<void> {
+    await this.q("UPDATE faq_candidates SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'approving'", utcIsoNow(), id).run();
+  }
+
+  /** pending → rejected (the row is kept); true if it was pending. */
+  async rejectFaqCandidate(id: number): Promise<boolean> {
+    const r = await this.q("UPDATE faq_candidates SET status = 'rejected', updated_at = ? WHERE id = ? AND status = 'pending'", utcIsoNow(), id).run();
+    return r.meta.changes === 1;
   }
 
   // ── unanswered ──────────────────────────────────────────────────────────
