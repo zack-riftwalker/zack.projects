@@ -1,7 +1,7 @@
 import { TLDeserialization, TLSerialization } from '../../src/monshi/eitaa/tl/tl_utils.js';
 import { Specs } from '../../src/monshi/eitaa/tl/specs.js';
 
-export interface EitaaCall { method: string; token: string; raw: Uint8Array }
+export interface EitaaCall { method: string; token: string; raw: Uint8Array; url: string }
 
 function encode(obj: any): Uint8Array {
   const inApi = Specs.API.constructors.some((c) => c.predicate === obj._);
@@ -22,7 +22,7 @@ export function fakeEitaa() {
     const raw = new Uint8Array(outer.packed_data);
     const id = new DataView(raw.buffer).getInt32(0, true);
     const method = Specs.API.methods.find((m) => m.id === id)?.method ?? 'unknown:' + id;
-    calls.push({ method, token: outer.token, raw });
+    calls.push({ method, token: outer.token, raw, url: String(input) });
     let r = queues[method]?.shift();
     if (typeof r === 'function') r = await r(); // a responder can act (e.g. change the DB, run a poll) mid-call
     if (!r) throw new Error('fakeEitaa: no response queued for ' + method);

@@ -226,6 +226,8 @@ export async function cmdMirrorPost(ctx: MonshiCtx): Promise<void> {
   if (!id) return void (await ctx.reply('لینک یا شماره‌ی یک پست همین کانال را بفرستید، مثلاً:\n/mirror_post https://t.me/' + (cfg.tg!.username ?? 'c/…') + '/123'));
   const r = await mirrorOne(ctx.app, cfg.tg!, id);
   await ctx.reply(r.result === 'queued' ? '⏳ پست ' + id + ' در صف انتشار ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).'
+    : r.result === 'requeued' ? '🔁 پست ' + id + ' قبلاً ناموفق بود؛ دوباره در صف انتشار ایتا قرار گرفت.'
+    : r.result === 'maybe_sent' ? '⚠️ ارسال قبلی این آلبوم شاید به ایتا رسیده باشد (خطای شبکه)؛ برای جلوگیری از انتشار دوباره، دوباره فرستاده نمی‌شود. کانال ایتا را چک کنید.'
     : r.result === 'exists' ? 'این پست قبلاً در ایتا منتشر شده یا در صف است.'
     : '❌ پست ' + id + ' خوانده نشد: ' + r.error);
 }
@@ -238,7 +240,9 @@ export async function cmdMirrorLast(ctx: MonshiCtx): Promise<void> {
   if (!Number.isInteger(n) || n < 1 || n > MAX_LAST) return void (await ctx.reply('تعداد را بین ۱ و ' + MAX_LAST + ' بفرستید: /mirror_last 2'));
   const r = await mirrorLast(ctx.app, cfg.tg!, n);
   if ('error' in r) return void (await ctx.reply('❌ ' + r.error));
-  await ctx.reply((r.queued ? '⏳ ' + r.queued + ' پیام از ' + r.posts + ' پست آخر به ترتیب در صف انتشار ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).' : 'پستی به صف اضافه نشد.') +
+  await ctx.reply((r.queued ? '⏳ ' + r.queued + ' پیام از ' + r.posts + ' پست آخر به ترتیب در صف انتشار ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).' : r.requeued ? '' : 'پستی به صف اضافه نشد.') +
+    (r.requeued ? (r.queued ? '\n' : '') + '🔁 ' + r.requeued + ' پیام ناموفق دوباره در صف قرار گرفت.' : '') +
+    (r.unsafe.length ? '\n⚠️ آلبوم ' + r.unsafe.join('، ') + ' شاید قبلاً به ایتا رسیده باشد؛ دوباره فرستاده نشد.' : '') +
     (r.exists ? '\n' + r.exists + ' پیام قبلاً منتشر شده یا در صف بود.' : '') +
     (r.failed.length ? '\n⚠️ خوانده نشد: ' + r.failed.join('، ') : ''));
 }

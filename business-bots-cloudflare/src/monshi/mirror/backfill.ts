@@ -7,7 +7,7 @@
  */
 import type { MonshiApp } from '../../apps';
 import type { TgChannel } from './config';
-import { MirrorDb } from './db';
+import { MirrorDb, type MirrorRow } from './db';
 import { extractPost } from './transform';
 
 export const MAX_LAST = 5;
@@ -44,7 +44,41 @@ export function parsePreviewPage(html: string, username: string): number[][] {
   return posts.sort((a, b) => a[0] - b[0]);
 }
 
-export type QueueResult = 'queued' | 'exists' | 'error';
+export type QueueResult = 'queued' | 'requeued' | 'maybe_sent' | 'exists' | 'error';
+
+// a failure that leaves open whether the send itself got through (timeout, network, server error)
+const MAYBE_SENT = /Timeout|AbortError|NetworkError|network connection|fetch failed|HTTP 5\d\d|INTERNAL/i;
+
+/**
+ * Failed posts go again from scratch (attempts, upload, error reset). No double post: a single post keeps its
+ * random_id, so if an earlier try did get through Eitaa answers RANDOM_ID_DUPLICATE and it is marked sent. An album
+ * gets new random ids, so one whose send may have got through (timeout etc.) is NOT re-queued: `unsafe` lists them.
+ * Sent posts are never touched.
+ */
+export async function requeueFailed(app: MonshiApp, ch: TgChannel, rows: MirrorRow[]): Promise<{ requeued: number; unsafe: number[] }> {
+  const db = new MirrorDb(app.raw);
+  const seen = new Set<number>();
+  const out: { id: number; progress: string | null }[] = [];
+  const unsafe: number[] = [];
+  for (const r of rows) {
+    if (r.status !== 'failed' || seen.has(r.id)) continue;
+    const unit = r.media_group_id ? await db.failedGroup(ch.id, r.media_group_id) : [r];
+    if (!unit.some((u) => u.id === r.id)) unit.push(r);
+    unit.forEach((u) => seen.add(u.id));
+    const progs = unit.map((u) => (u.progress ? JSON.parse(u.progress) : {}));
+    const album = progs.find((p) => p.album);
+    if (album) {
+      if (MAYBE_SENT.test(unit.map((u) => u.error ?? '').join(' '))) {
+        unsafe.push(unit[0].tg_message_id);
+        continue;
+      }
+      unit.forEach((u) => out.push({ id: u.id, progress: null }));
+      continue;
+    }
+    unit.forEach((u, i) => out.push({ id: u.id, progress: progs[i].random_id ? JSON.stringify({ random_id: progs[i].random_id }) : null }));
+  }
+  return { requeued: out.length ? await db.requeue(out, app.apps.now().getTime()) : 0, unsafe };
+}
 
 /** Forwards a post to the owner's chat (silently) to read its content; the caller deletes the copy. */
 async function readPost(app: MonshiApp, ch: TgChannel, id: number): Promise<{ msg: any; copy: number } | { error: string }> {
@@ -69,6 +103,10 @@ async function deleteCopies(app: MonshiApp, copies: number[]): Promise<void> {
 /** /mirror_post: one existing post. */
 export async function mirrorOne(app: MonshiApp, ch: TgChannel, id: number): Promise<{ result: QueueResult; error?: string }> {
   const existing = await new MirrorDb(app.raw).post(ch.id, id);
+  if (existing?.status === 'failed') {
+    const r = await requeueFailed(app, ch, [existing]);
+    return { result: r.unsafe.length ? 'maybe_sent' : r.requeued ? 'requeued' : 'exists' };
+  }
   if (existing) return { result: 'exists' };
   const r = await readPost(app, ch, id);
   if ('error' in r) return { result: 'error', error: r.error };
@@ -96,13 +134,17 @@ async function latestPosts(app: MonshiApp, ch: TgChannel, n: number): Promise<{ 
   return { posts: Array.from({ length: Math.min(MAX_FORWARDS, n * 4) }, (_x, i) => [row.id! - i]).filter((p) => p[0] > 0).reverse(), fromPage: false };
 }
 
-export interface LastReport { queued: number; exists: number; failed: string[]; posts: number }
+export interface LastReport { queued: number; requeued: number; exists: number; failed: string[]; posts: number; unsafe: number[] }
 
 /** /mirror_last N: the last N posts, queued oldest first (so they appear on Eitaa in the same order). */
 export async function mirrorLast(app: MonshiApp, ch: TgChannel, n: number): Promise<LastReport | { error: string }> {
   const latest = await latestPosts(app, ch, n);
   if ('error' in latest) return latest;
   const { posts: found, fromPage } = latest;
+  // posts already known are not read again: failed ones are re-queued, the rest (sent / in the queue) left alone
+  const known = await new MirrorDb(app.raw).postsByIds(ch.id, found.flat());
+  const knownIds = new Set(known.map((k) => k.tg_message_id));
+  const again = await requeueFailed(app, ch, known);
   const read: { id: number; msg: any; group: string | null }[] = [];
   const copies: number[] = [];
   const failed: string[] = [];
@@ -112,6 +154,10 @@ export async function mirrorLast(app: MonshiApp, ch: TgChannel, n: number): Prom
   for (const post of [...found].reverse()) {
     if (!fromPage && groups.size >= n) break;
     const group = post.length > 1 ? 'fwd:' + ch.id + ':' + post[0] : null;
+    if (post.some((id) => knownIds.has(id))) {
+      groups.add('known:' + post[0]);
+      continue;
+    }
     for (const id of post) {
       if (forwards >= MAX_FORWARDS || app.apps.budget.remaining() < 8) break;
       forwards += 1;
@@ -127,11 +173,11 @@ export async function mirrorLast(app: MonshiApp, ch: TgChannel, n: number): Prom
   }
   await deleteCopies(app, copies);
   let queued = 0;
-  let exists = 0;
+  let exists = known.filter((k) => k.status !== 'failed').length;
   for (const r of read.sort((a, b) => a.id - b.id)) {
     if (app.apps.budget.remaining() < 2) break;
     if (await enqueueRead(app, ch, r.id, r.msg, r.group)) queued += 1;
     else exists += 1;
   }
-  return { queued, exists, failed, posts: groups.size };
+  return { queued, requeued: again.requeued, exists, failed, posts: groups.size, unsafe: again.unsafe };
 }

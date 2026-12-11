@@ -6,10 +6,11 @@ import { decodeCall, eUser, fakeEitaa, state } from '../helpers/fakeEitaa';
 import { createApps } from '../../src/apps';
 import { processMirror, ALBUM_WAIT_MS, FINISH_UNITS } from '../../src/monshi/mirror/worker';
 import {
-  applyUsernameMap, extractPost, inputFile, mapUrl, mirrorEntities, partCount, PART_SIZE, postLink, sentIds, uploadedMedia, cleanUsername,
+  applyUsernameMap, extractPost, inputFile, mapUrl, mirrorEntities, partCount, partSize, postLink, sentIds, uploadedMedia, cleanUsername,
 } from '../../src/monshi/mirror/transform';
 import { EitaaPoller } from '../../src/monshi/eitaa/poller';
 import { parsePostRef, parsePreviewPage } from '../../src/monshi/mirror/backfill';
+import { UPLOAD_ENDPOINTS } from '../../src/monshi/eitaa/client';
 
 const NOTIFY = 6001;
 const CH = { id: -1001234567890, type: 'channel', title: 'کانال من', username: 'mychan' };
@@ -161,13 +162,18 @@ describe('mirror: building Eitaa objects', () => {
     expect(uploadedMedia(extractPost({ message_id: 1, chat: CH, photo: [{ file_id: 'p', file_unique_id: 'p' }] }), f)).toEqual({ _: 'inputMediaUploadedPhoto', flags: 0, file: f });
   });
 
-  it('splits into 512 KB parts; > 10 MB uses inputFileBig', () => {
+  it('splits into parts like Eitaa\'s web client (32 KB < 100 KB, 256 KB, 512 KB > 64 MB); from 10 MB inputFileBig', () => {
+    expect(partSize(50_000)).toBe(32 * 1024);
+    expect(partSize(221_563)).toBe(256 * 1024);
+    expect(partSize(65 * 1024 * 1024)).toBe(512 * 1024);
     expect(partCount(1)).toBe(1);
-    expect(partCount(PART_SIZE)).toBe(1);
-    expect(partCount(PART_SIZE + 1)).toBe(2);
-    expect(partCount(20 * 1024 * 1024)).toBe(40);
-    expect(inputFile('9', 5 * 1024 * 1024, 'a')).toMatchObject({ _: 'inputFile', parts: 10, md5_checksum: '' });
-    expect(inputFile('9', 11 * 1024 * 1024, 'a')).toMatchObject({ _: 'inputFileBig', parts: 22 });
+    expect(partCount(50_000)).toBe(2);
+    expect(partCount(221_563)).toBe(1);
+    expect(partCount(256 * 1024 + 1)).toBe(2);
+    expect(partCount(20 * 1024 * 1024)).toBe(80);
+    expect(inputFile('9', 5 * 1024 * 1024, 'a')).toMatchObject({ _: 'inputFile', parts: 20, md5_checksum: '' });
+    expect(inputFile('9', 10 * 1024 * 1024, 'a')).toMatchObject({ _: 'inputFileBig', parts: 40 });
+    expect(inputFile('9', 11 * 1024 * 1024, 'a')).toMatchObject({ _: 'inputFileBig', parts: 44 });
   });
 
   it('reads the new ids from Updates by random_id; post links', () => {
@@ -277,48 +283,58 @@ describe('mirror: publishing on Eitaa', () => {
   it('a photo is downloaded from Telegram, uploaded in parts and sent as inputMediaUploadedPhoto with its caption', async () => {
     const { t, e, net } = await setup({ sizes: { P1: 700_000 } });
     await t.send('monshi', post({ caption: 'عکس', photo: [{ file_id: 's', file_unique_id: 's' }, { file_id: 'P1', file_unique_id: 'p1', file_size: 700_000 }] }));
-    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('upload.saveFilePart', OK, OK, OK);
     e.respond('messages.sendMedia', sentReply(e, 31));
     await work(t);
     expect(t.tg.of('getFile')[0].payload.file_id).toBe('P1');
     expect(net.downloads).toHaveLength(1);
-    expect(e.methods()).toEqual(['upload.saveFilePart', 'upload.saveFilePart', 'messages.sendMedia']);
-    const parts = e.calls.slice(0, 2).map(decodeCall);
-    expect(parts.map((p) => p.file_part)).toEqual([0, 1]);
-    expect(parts[0].bytes.length).toBe(PART_SIZE);
-    expect(parts[1].bytes.length).toBe(700_000 - PART_SIZE);
-    expect(parts[0].file_id).toBe(parts[1].file_id);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'upload.saveFilePart', 'upload.saveFilePart', 'messages.sendMedia']);
+    const parts = e.calls.slice(0, 3).map(decodeCall);
+    expect(parts.map((p) => p.file_part)).toEqual([0, 1, 2]);
+    expect(parts.map((p) => p.bytes.length)).toEqual([262144, 262144, 700_000 - 2 * 262144]);
+    expect(new Set(parts.map((p) => p.file_id)).size).toBe(1);
     expect(parts[0]).toMatchObject({ flags: 3, peer: { _: 'peerChannel', channel_id: '4242' }, totalFileSize: '700000' });
-    const send = decodeCall(e.calls[2]);
-    expect(send.media).toMatchObject({ _: 'inputMediaUploadedPhoto', file: { _: 'inputFile', parts: 2, id: parts[0].file_id } });
+    // the parts go to ONE of Eitaa's upload hosts (the API host answers them but the send then fails: MEDIA_EMPTY)
+    const hosts = new Set(e.calls.slice(0, 3).map((c) => c.url));
+    expect(hosts.size).toBe(1);
+    expect(UPLOAD_ENDPOINTS).toContain([...hosts][0]);
+    expect(e.calls[3].url).toBe('https://hasan.eitaa.ir/eitaa/');
+    const send = decodeCall(e.calls[3]);
+    expect(send.media).toMatchObject({ _: 'inputMediaUploadedPhoto', file: { _: 'inputFile', parts: 3, id: parts[0].file_id, md5_checksum: '' } });
     expect(send.message).toBe('عکس');
     expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[31]' });
   });
 
   it('a file over 10 MB uses saveBigFilePart and resumes across invocations within the 50-call budget', async () => {
-    const size = 11 * 1024 * 1024; // 22 parts
+    const size = 11 * 1024 * 1024; // 44 parts of 256 KB
     const { t, e, net } = await setup({ sizes: { BIG: size } });
     await t.send('monshi', post({ caption: 'فایل', document: { file_id: 'BIG', file_unique_id: 'big', file_size: size, file_name: 'a.zip', mime_type: 'application/zip' } }));
-    e.respond('upload.saveBigFilePart', ...Array.from({ length: 22 }, () => OK));
+    e.respond('upload.saveBigFilePart', ...Array.from({ length: 44 }, () => OK));
     e.respond('messages.sendMedia', sentReply(e, 44));
-    const b1 = await work(t, Date.now(), { reserve: 30 }); // leaves ~20 calls: not enough for 22 parts
+    const b1 = await work(t, Date.now(), { reserve: 30 }); // leaves ~20 calls: not enough for 44 parts
     expect(b1.used).toBeLessThanOrEqual(50 - 30);
     const done1 = e.methods().filter((m) => m === 'upload.saveBigFilePart').length;
     expect(done1).toBeGreaterThan(0);
-    expect(done1).toBeLessThan(22);
+    expect(done1).toBeLessThan(44);
     expect(rows(t)[0].status).toBe('pending');
     expect(JSON.parse(rows(t)[0].progress).upload.done).toBe(done1);
-    const b2 = await work(t, Date.now() + 1000);
-    expect(b2.used).toBeLessThanOrEqual(50);
+    let runs = 1;
+    for (let i = 1; i < 4 && rows(t)[0].status !== 'sent'; i++) {
+      const b = await work(t, Date.now() + 1000 * i);
+      expect(b.used).toBeLessThanOrEqual(50);
+      runs += 1;
+    }
+    expect(runs).toBeGreaterThanOrEqual(2);
     const parts = e.calls.filter((c) => c.method === 'upload.saveBigFilePart').map(decodeCall);
-    expect(parts.map((p) => p.file_part)).toEqual(Array.from({ length: 22 }, (_x, i) => i));
+    expect(parts.map((p) => p.file_part)).toEqual(Array.from({ length: 44 }, (_x, i) => i));
     expect(new Set(parts.map((p) => p.file_id)).size).toBe(1);
-    expect(parts.every((p) => p.file_total_parts === 22)).toBe(true);
+    expect(new Set(e.calls.filter((c) => c.method === 'upload.saveBigFilePart').map((c) => c.url)).size).toBe(1);
+    expect(parts.every((p) => p.file_total_parts === 44)).toBe(true);
     expect(parts.every((p) => p.flags === 3 && p.peer?.channel_id === '4242' && String(p.totalFileSize) === String(size))).toBe(true);
     expect(t.tg.of('getFile')).toHaveLength(1); // the file path is kept between invocations
-    expect(net.downloads).toHaveLength(2);
+    expect(net.downloads).toHaveLength(runs); // re-downloaded per invocation (never held between them)
     const send = decodeCall(e.calls.at(-1)!);
-    expect(send.media).toMatchObject({ _: 'inputMediaUploadedDocument', flags: 16, mime_type: 'application/zip', file: { _: 'inputFileBig', parts: 22 } });
+    expect(send.media).toMatchObject({ _: 'inputMediaUploadedDocument', flags: 16, mime_type: 'application/zip', file: { _: 'inputFileBig', parts: 44 } });
     expect(rows(t)[0].status).toBe('sent');
   });
 
@@ -647,7 +663,8 @@ describe('mirror: existing posts', () => {
     expect(ownerTexts(t).at(-1)).toContain('/mirror_post');
     t.monshiDb.sqlite.prepare("INSERT INTO mirror_posts (kind, tg_chat_id, tg_message_id, payload, status, created_at, updated_at) VALUES ('post', ?, 9, '{}', 'sent', 1, 1)").run(priv.id);
     t.tg.setChannelPost(priv.id, 8, { text: 'هشت' });
-    await t.send('monshi', textUpdate(OWNER, '/mirror_last 1'));
+    await t.send('monshi', textUpdate(OWNER, '/mirror_last 2')); // 9 is already mirrored (counts as one), 8 is read
+    expect(t.tg.of('forwardMessage').map((c) => c.payload.message_id)).toEqual([8]);
     expect(rows(t).find((x) => x.tg_message_id === 8)).toBeTruthy();
     expect(t.tg.of('forwardMessage').length).toBeLessThanOrEqual(20);
   });
@@ -785,5 +802,54 @@ describe('mirror: /mirror_setup refreshes the webhook', () => {
     t.tg.fail('setWebhook', () => true, 400, 'Bad Request: nope');
     await t.send('monshi', textUpdate(OWNER, '/mirror_setup'));
     expect(ownerTexts(t).at(-1)).toContain('ناموفق');
+  });
+});
+
+describe('mirror: failed posts can be sent again', () => {
+  const insert = (t: TestEnv, id: number, status: string, o: { group?: string; progress?: any; error?: string; payload?: any } = {}) =>
+    t.monshiDb.sqlite.prepare(
+      'INSERT INTO mirror_posts (kind, tg_chat_id, tg_message_id, media_group_id, payload, status, progress, attempts, error, created_at, updated_at) VALUES (\'post\', ?, ?, ?, ?, ?, ?, 6, ?, 1, 1)',
+    ).run(CH.id, id, o.group ?? null, JSON.stringify(o.payload ?? extractPost({ message_id: id, chat: CH, caption: 'عکس ' + id, photo: [{ file_id: 'F' + id, file_unique_id: 'f' + id }], ...(o.group ? { media_group_id: o.group } : {}) })),
+      status, o.progress === undefined ? null : JSON.stringify(o.progress), o.error ?? null);
+
+  it('/mirror_post re-queues a failed post from scratch, keeping its random_id; it then goes out once', async () => {
+    const { t, e } = await setup();
+    insert(t, 708, 'failed', { error: 'MEDIA_EMPTY12', progress: { upload: { file_id: '55', done: 1, size: 1000 }, file: { _: 'inputFile', id: '55', parts: 1 }, random_id: '1234567' } });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 708'));
+    expect(ownerTexts(t).at(-1)).toContain('دوباره در صف');
+    expect(t.tg.of('forwardMessage')).toHaveLength(0);
+    expect(rows(t)[0]).toMatchObject({ status: 'pending', attempts: 0, error: null, progress: JSON.stringify({ random_id: '1234567' }) });
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 278));
+    await work(t);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia']);
+    expect(UPLOAD_ENDPOINTS).toContain(e.calls[0].url);
+    expect(decodeCall(e.calls[0]).file_id).not.toBe('55'); // a fresh upload
+    expect(decodeCall(e.calls[1]).random_id).toBe('1234567');
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[278]' });
+    // sent: never again
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 708'));
+    expect(ownerTexts(t).at(-1)).toContain('قبلاً');
+    expect(rows(t)[0].status).toBe('sent');
+  });
+
+  it('/mirror_last re-queues failed posts (a failed album as a whole, from scratch) and leaves sent ones alone, without reading them again', async () => {
+    const { t } = await setup({ pages: { mychan: PAGE } });
+    for (const id of [41, 42, 43]) insert(t, id, 'failed', { group: 'G41', error: 'MEDIA_EMPTY12', progress: id === 41 ? { album: { items: [], random_ids: ['9'], members: [] } } : {} });
+    insert(t, 45, 'sent');
+    await t.send('monshi', textUpdate(OWNER, '/mirror_last 2'));
+    expect(t.tg.of('forwardMessage')).toHaveLength(0);
+    const r = rows(t);
+    expect(r.filter((x) => x.tg_message_id < 45).map((x) => [x.status, x.attempts, x.progress])).toEqual([['pending', 0, null], ['pending', 0, null], ['pending', 0, null]]);
+    expect(r.find((x) => x.tg_message_id === 45).status).toBe('sent');
+    expect(ownerTexts(t).at(-1)).toContain('3 پیام ناموفق دوباره');
+  });
+
+  it('an album whose send may have got through (timeout) is not re-queued', async () => {
+    const { t } = await setup();
+    for (const id of [51, 52]) insert(t, id, 'failed', { group: 'G51', error: 'TimeoutError: The operation timed out.', progress: id === 51 ? { album: { items: [51, 52], random_ids: ['1', '2'], members: [51, 52] } } : {} });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 51'));
+    expect(ownerTexts(t).at(-1)).toContain('شاید');
+    expect(rows(t).map((x) => x.status)).toEqual(['failed', 'failed']);
   });
 });

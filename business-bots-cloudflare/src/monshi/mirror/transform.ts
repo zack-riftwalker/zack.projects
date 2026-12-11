@@ -8,9 +8,10 @@ import { toEitaaEntities } from '../eitaa/menu';
 
 /** Bot API getFile refuses anything bigger: such files are posted as caption only and the owner is told. */
 export const TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024;
-/** Eitaa (like Telegram) wants 512 KB parts; above 10 MB the «big file» calls are used. */
-export const PART_SIZE = 512 * 1024;
+/** From 10 MB the «big file» calls are used (the official web client: size >= 10485760). */
 export const BIG_FILE_THRESHOLD = 10 * 1024 * 1024;
+/** Part size as Eitaa's web client picks it: 32 KB under 100 KB, 512 KB over 64 MB, else 256 KB. */
+export const partSize = (size: number): number => (size > 64 * 1024 * 1024 ? 512 * 1024 : size < 100 * 1024 ? 32 * 1024 : 256 * 1024);
 
 export type MirrorType = 'text' | 'photo' | 'video' | 'animation' | 'document' | 'audio' | 'voice' | 'video_note' | 'unsupported';
 
@@ -170,7 +171,8 @@ export function mirrorEntities(entities: MessageEntity[]): Record<string, unknow
 
 // ─── Eitaa media ─────────────────────────────────────────────────────────────
 
-export const partCount = (size: number): number => Math.max(1, Math.ceil(size / PART_SIZE));
+export const partCount = (size: number): number => Math.max(1, Math.ceil(size / partSize(size)));
+export const isBigFile = (size: number): boolean => size >= BIG_FILE_THRESHOLD;
 
 const EXT: Record<string, string> = { photo: 'jpg', video: 'mp4', animation: 'mp4', video_note: 'mp4', voice: 'ogg', audio: 'mp3', document: 'bin' };
 
@@ -181,7 +183,7 @@ export function fileName(p: MirrorPayload): string {
 /** The InputFile of a finished upload: big files (> 10 MB) have no md5 and use inputFileBig. */
 export function inputFile(fileId: string, size: number, name: string): Record<string, unknown> {
   const parts = partCount(size);
-  return size > BIG_FILE_THRESHOLD
+  return isBigFile(size)
     ? { _: 'inputFileBig', id: fileId, parts, name }
     : { _: 'inputFile', id: fileId, parts, name, md5_checksum: '' };
 }

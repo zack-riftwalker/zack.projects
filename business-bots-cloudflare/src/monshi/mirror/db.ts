@@ -115,6 +115,30 @@ export class MirrorDb {
     return lp.eitaa ? String(lp.eitaa) : undefined;
   }
 
+  /** The posts (not edits) of a channel with these message ids. */
+  async postsByIds(chatId: number, msgIds: number[]): Promise<MirrorRow[]> {
+    if (!msgIds.length) return [];
+    return (await this.db.prepare(
+      "SELECT * FROM mirror_posts WHERE kind = 'post' AND edit_date = 0 AND tg_chat_id = ? AND tg_message_id IN (" + msgIds.map(() => '?').join(', ') + ')',
+    ).bind(chatId, ...msgIds).all<MirrorRow>()).results;
+  }
+
+  /** The failed items of a failed album (they failed together and go again together). */
+  async failedGroup(chatId: number, groupId: string): Promise<MirrorRow[]> {
+    return (await this.db.prepare(
+      "SELECT * FROM mirror_posts WHERE kind = 'post' AND tg_chat_id = ? AND media_group_id = ? AND status = 'failed' ORDER BY tg_message_id",
+    ).bind(chatId, groupId).all<MirrorRow>()).results;
+  }
+
+  /** Failed → pending again, from scratch; `progress` per row (a kept random_id). Only rows still 'failed' change. */
+  async requeue(rows: { id: number; progress: string | null }[], now: number): Promise<number> {
+    if (!rows.length) return 0;
+    const res = await this.db.batch(rows.map((r) => this.db.prepare(
+      "UPDATE mirror_posts SET status = 'pending', attempts = 0, error = NULL, eitaa_msg_ids = NULL, next_at = 0, lease_until = 0, progress = ?, created_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+    ).bind(r.progress, now, now, r.id)));
+    return res.reduce((n, x) => n + x.meta.changes, 0);
+  }
+
   async markDeleted(ids: number[], now: number): Promise<void> {
     if (!ids.length) return;
     await this.db.prepare(

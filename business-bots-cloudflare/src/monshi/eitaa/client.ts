@@ -9,6 +9,13 @@ import { TLDeserialization, TLSerialization } from './tl/tl_utils.js';
 
 export const EITAA_BCID = 'eitaa';
 const ENDPOINT = 'https://hasan.eitaa.ir/eitaa/';
+/**
+ * File parts go to Eitaa's upload hosts, not the API host: the official web client (dcUploads) and Android
+ * (connectionType 4) do so, and parts sent to the API host are acknowledged but a send then fails with MEDIA_EMPTY.
+ */
+export const UPLOAD_ENDPOINTS = ['https://alzheimer.eitaa.com/eitaa/', 'https://fateme.eitaa.com/eitaa/', 'https://ali.eitaa.com/eitaa/', 'https://meysam.eitaa.com/eitaa/'];
+/** One upload host per file (all its parts, across invocations): picked from the file id. */
+export const uploadEndpoint = (fileId: string): string => UPLOAD_ENDPOINTS[Number(BigInt(fileId) % BigInt(UPLOAD_ENDPOINTS.length))];
 const LAYER = 133;
 // public web-client identity (the same one EitaaBun uses)
 export const API_ID = 1025907;
@@ -50,14 +57,14 @@ export function decodeResponse(buf: Uint8Array): any {
   return obj;
 }
 
-async function rawCall(app: MonshiApp, cred: Credentials, method: string, params: Record<string, unknown>): Promise<any> {
+async function rawCall(app: MonshiApp, cred: Credentials, method: string, params: Record<string, unknown>, endpoint = ENDPOINT): Promise<any> {
   app.apps.budget.take();
   let out;
   // cleared once the call is done: a timer left pending can keep the fast poller's Durable Object active (billed time)
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(new DOMException('The operation timed out.', 'TimeoutError')), 15000);
   try {
-    const res = await app.apps.fetch(ENDPOINT, { method: 'POST', body: encodeCall(cred, method, params), signal: abort.signal });
+    const res = await app.apps.fetch(endpoint, { method: 'POST', body: encodeCall(cred, method, params), signal: abort.signal });
     if (!res.ok) throw new EitaaError('HTTP ' + res.status);
     out = decodeResponse(new Uint8Array(await res.arrayBuffer()));
   } catch (err) {
@@ -75,8 +82,8 @@ async function rawCall(app: MonshiApp, cred: Credentials, method: string, params
  * One API call (counts one subrequest). Throws EitaaError on an rpc error. A logged-in session's token expires
  * after a while: Eitaa then answers any call with eitaa_updates_expire_token → renew it, save it, retry once.
  */
-export async function call(app: MonshiApp, cred: Credentials, method: string, params: Record<string, unknown> = {}): Promise<any> {
-  const out = await rawCall(app, cred, method, params);
+export async function call(app: MonshiApp, cred: Credentials, method: string, params: Record<string, unknown> = {}, endpoint = ENDPOINT): Promise<any> {
+  const out = await rawCall(app, cred, method, params, endpoint);
   // the deserializer may camelCase these Eitaa-only predicates (eitaa_updates_expire_token → eitaaUpdatesExpireToken)
   const kind = String(out?._ ?? '').replace(/_(\w)/g, (_m, c) => c.toUpperCase());
   if (kind !== 'eitaaUpdatesExpireToken' || !('me' in cred)) return out;
@@ -87,7 +94,7 @@ export async function call(app: MonshiApp, cred: Credentials, method: string, pa
   // only the token field is written, and only while this login is still the stored one
   await updateSession(app, cred as EitaaSession, { token: r.token });
   console.log('🔑 [Eitaa] token renewed');
-  return rawCall(app, cred, method, params);
+  return rawCall(app, cred, method, params, endpoint);
 }
 
 /** «media» of an incoming message → the bot's message_type names. */

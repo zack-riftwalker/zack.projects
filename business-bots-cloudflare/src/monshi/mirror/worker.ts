@@ -10,12 +10,12 @@
 import type { MonshiApp } from '../../apps';
 import { BudgetExceededError } from '../../lib/budget';
 import { Markup } from '../../lib/markup';
-import { call, EitaaError, randomLong } from '../eitaa/client';
+import { call, EitaaError, randomLong, uploadEndpoint } from '../eitaa/client';
 import { loadSession, type EitaaSession } from '../eitaa/session';
 import { eitaaPeer, K_FLOOD, loadMirrorConfig, type MirrorConfig } from './config';
 import { MirrorDb, type MirrorRow } from './db';
 import {
-  applyUsernameMap, BIG_FILE_THRESHOLD, fileName, inputFile, mirrorEntities, PART_SIZE, partCount, postLink, sentIds,
+  applyUsernameMap, fileName, inputFile, isBigFile, mirrorEntities, partCount, partSize, postLink, sentIds,
   storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, type MirrorPayload,
 } from './transform';
 
@@ -30,7 +30,7 @@ export const FINISH_UNITS = 5;
 
 const backoff = (attempt: number): number => Math.min(15_000 * 2 ** (attempt - 1), 10 * 60_000);
 
-interface Upload { file_id: string; done: number; path?: string; size?: number }
+interface Upload { file_id: string; done: number; path?: string; size?: number; part_size?: number }
 interface Progress {
   upload?: Upload;
   /** finished upload (single post) */
@@ -153,19 +153,23 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<R
     delete u.path; // the link may have expired (Telegram keeps it ≥ 1 h): ask for a new one next time
     throw err;
   }
+  // parts of another size (an older version) can't be continued: start over under a new file id
+  const size = partSize(bytes.length);
+  if (u.part_size !== size || u.size !== bytes.length) Object.assign(u, { file_id: u.done ? randomLong() : u.file_id, done: 0, part_size: size });
   u.size = bytes.length;
   const total = partCount(bytes.length);
-  const big = bytes.length > BIG_FILE_THRESHOLD;
+  const big = isBigFile(bytes.length);
+  const host = uploadEndpoint(u.file_id);
   const sliceStart = u.done;
   while (u.done < total) {
     // at least one part per invocation, so a slow link still moves forward
     if (left(run) < 1 + FINISH_UNITS || (u.done > sliceStart && timeUp(run))) return 'paused';
-    const chunk = bytes.subarray(u.done * PART_SIZE, (u.done + 1) * PART_SIZE);
+    const chunk = bytes.subarray(u.done * size, (u.done + 1) * size);
     // Eitaa's layer adds optional peer (flags.0, type Peer — so peerChannel, not inputPeerChannel) and totalFileSize (flags.1)
     const extra = { flags: 1 | 2, peer: { _: 'peerChannel', channel_id: run.cfg.eitaa!.id }, totalFileSize: bytes.length };
     const r = big
-      ? await call(run.app, run.s, 'upload.saveBigFilePart', { file_id: u.file_id, file_part: u.done, file_total_parts: total, bytes: chunk, ...extra })
-      : await call(run.app, run.s, 'upload.saveFilePart', { file_id: u.file_id, file_part: u.done, bytes: chunk, ...extra });
+      ? await call(run.app, run.s, 'upload.saveBigFilePart', { file_id: u.file_id, file_part: u.done, file_total_parts: total, bytes: chunk, ...extra }, host)
+      : await call(run.app, run.s, 'upload.saveFilePart', { file_id: u.file_id, file_part: u.done, bytes: chunk, ...extra }, host);
     if (!(r === true || r?._ === 'boolTrue')) throw new EitaaError('upload part ' + u.done + ' refused: ' + (r?._ ?? r));
     u.done += 1;
   }
