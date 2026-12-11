@@ -8,6 +8,8 @@ export interface MonshiSession {
   awaiting_hours_day?: string;
   settings_edit?: { key: string };
   awaiting_cooldown?: boolean;
+  /** /mirror_setup: the next post forwarded from a channel sets the mirror's source channel */
+  mirror_await_forward?: boolean;
 }
 
 /** `ctx.session` exists only in the admin's private chat — never touch it in other handlers. */
@@ -15,5 +17,5 @@ export type MonshiCtx = Context & SessionFlavor<MonshiSession> & { app: MonshiAp
 
 /** Keys of every wizard state that can be open in the admin session. */
 export const WIZARD_STATE_KEYS = [
-  'faq_wizard', 'faq_edit', 'order_wizard', 'awaiting_hours_day', 'settings_edit', 'awaiting_cooldown',
+  'faq_wizard', 'faq_edit', 'order_wizard', 'awaiting_hours_day', 'settings_edit', 'awaiting_cooldown', 'mirror_await_forward',
 ] as const;

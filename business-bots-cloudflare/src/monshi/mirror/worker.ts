@@ -1,0 +1,429 @@
+/**
+ * Telegram channel → Eitaa channel mirror: the worker. Runs after each fast-poller tick (Durable Object alarm, every
+ * few seconds) and in the minute cron when that one is down. Every step is resumable and bounded: a big file is
+ * uploaded a slice of 512 KB parts per invocation (the progress is stored), so one invocation never exceeds its
+ * 50-subrequest budget nor holds the Eitaa poller for long.
+ *
+ * No double posts: a row is claimed (lease) before any work, and its random_id is stored before the send — a retry
+ * after a lost answer sends the same random_id, which Eitaa (like Telegram) refuses as RANDOM_ID_DUPLICATE.
+ */
+import type { MonshiApp } from '../../apps';
+import { BudgetExceededError } from '../../lib/budget';
+import { Markup } from '../../lib/markup';
+import { call, EitaaError, randomLong } from '../eitaa/client';
+import { loadSession, type EitaaSession } from '../eitaa/session';
+import { eitaaPeer, K_FLOOD, loadMirrorConfig, type MirrorConfig } from './config';
+import { MirrorDb, type MirrorRow } from './db';
+import {
+  applyUsernameMap, BIG_FILE_THRESHOLD, fileName, inputFile, mirrorEntities, PART_SIZE, partCount, postLink, sentIds,
+  storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, type MirrorPayload,
+} from './transform';
+
+/** Album items arrive as separate updates: wait this long after the newest one before sending the album. */
+export const ALBUM_WAIT_MS = 8_000;
+export const LEASE_MS = 120_000;
+export const MAX_ATTEMPTS = 6;
+/** Wall time one invocation may spend uploading (the fast poller's next customer poll waits for it). */
+export const SLICE_MS = 20_000;
+/** Kept for finishing a send: save «sending» + the send + a token refresh + save «sent» + the owner's notice. */
+export const FINISH_UNITS = 5;
+
+const backoff = (attempt: number): number => Math.min(15_000 * 2 ** (attempt - 1), 10 * 60_000);
+
+interface Upload { file_id: string; done: number; path?: string; size?: number }
+interface Progress {
+  upload?: Upload;
+  /** finished upload (single post) */
+  file?: Record<string, unknown>;
+  /** finished upload of an album item (uploadMedia → inputMediaPhoto/Document) */
+  media?: Record<string, unknown>;
+  /** album item that can't be in the album (too big / unsupported) */
+  excluded?: 'too_big' | 'unsupported';
+  random_id?: string;
+  /** caption only: the file was too big for the bot */
+  manual?: boolean;
+  album?: { items: number[]; random_ids: string[]; members: number[] };
+  member_of?: number;
+}
+
+interface Run {
+  app: MonshiApp;
+  s: EitaaSession;
+  cfg: MirrorConfig;
+  db: MirrorDb;
+  reserve: number;
+  deadline: number;
+  started: number;
+}
+
+class MirrorFlood extends Error {
+  constructor(readonly until: number) {
+    super('FLOOD_WAIT');
+  }
+}
+
+const nowMs = (run: Run): number => run.app.apps.now().getTime();
+const left = (run: Run): number => run.app.apps.budget.remaining() - run.reserve;
+const timeUp = (run: Run): boolean => Date.now() > run.deadline;
+const parseProgress = (raw: string | null): Progress => (raw ? JSON.parse(raw) : {});
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 200);
+
+export interface MirrorOpts {
+  /** subrequests to leave for jobs after this one in the same invocation */
+  reserve?: number;
+  /** wall time (ms) this run may take */
+  sliceMs?: number;
+}
+
+/** One bounded pass over the due mirror work. Never throws for a single bad post. */
+export async function processMirror(app: MonshiApp, opts: MirrorOpts = {}): Promise<void> {
+  const cfg = await loadMirrorConfig(app);
+  if (!cfg.active) return;
+  const now = app.apps.now().getTime();
+  if (Number((await app.ctx.getState(K_FLOOD)) ?? 0) > now) return;
+  const reserve = opts.reserve ?? 0;
+  if (app.apps.budget.remaining() - reserve < FINISH_UNITS + 3) return;
+  const s = await loadSession(app);
+  if (!s) return;
+  const run: Run = { app, s, cfg, db: new MirrorDb(app.raw), reserve, deadline: Date.now() + (opts.sliceMs ?? SLICE_MS), started: Date.now() };
+  const rows = await run.db.due(now);
+  const groups = new Set<string>();
+  for (const row of rows) {
+    if (left(run) < FINISH_UNITS + 3 || timeUp(run)) break;
+    try {
+      if (row.kind === 'edit') await processEdit(run, row);
+      else if (row.media_group_id) {
+        if (groups.has(row.media_group_id)) continue;
+        groups.add(row.media_group_id);
+        await processAlbum(run, row);
+      } else await processPost(run, row);
+    } catch (err) {
+      if (err instanceof MirrorFlood) {
+        await app.ctx.setState(K_FLOOD, String(err.until));
+        console.warn('⏳ [Mirror] FLOOD_WAIT: paused until ' + new Date(err.until).toISOString());
+        return;
+      }
+      if (err instanceof BudgetExceededError) return; // the lease runs out and the next tick resumes
+      console.error('❌ [Mirror] row ' + row.id + ' failed:', errText(err));
+    }
+  }
+}
+
+// ─── Telegram download + Eitaa upload ────────────────────────────────────────
+
+async function download(run: Run, path: string): Promise<Uint8Array> {
+  run.app.apps.budget.take();
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 60_000);
+  try {
+    const res = await run.app.apps.fetch('https://api.telegram.org/file/bot' + run.app.cfg.token + '/' + path, { signal: abort.signal });
+    // never put the URL in an error: it holds the bot token
+    if (!res.ok) throw new Error('Telegram file download: HTTP ' + res.status);
+    return new Uint8Array(await res.arrayBuffer());
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Uploads (the rest of) a post's file to Eitaa. 'paused' = out of budget or time for now (progress is in `prog`);
+ * 'too_big' = Telegram won't hand it to the bot. Otherwise the InputFile of the finished upload.
+ */
+async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<Record<string, unknown> | 'paused' | 'too_big'> {
+  const u: Upload = (prog.upload ??= { file_id: randomLong(), done: 0 });
+  if (!u.path) {
+    let f;
+    try {
+      f = await run.app.api.getFile(p.file!.file_id);
+    } catch (err: any) {
+      if (/too big/i.test(err?.description ?? err?.message ?? '')) return 'too_big';
+      throw err;
+    }
+    if (!f.file_path) throw new Error('getFile: no file_path');
+    u.path = f.file_path;
+    u.size = f.file_size;
+  }
+  if (left(run) < 2 + FINISH_UNITS) return 'paused';
+  let bytes: Uint8Array;
+  try {
+    bytes = await download(run, u.path);
+  } catch (err) {
+    delete u.path; // the link may have expired (Telegram keeps it ≥ 1 h): ask for a new one next time
+    throw err;
+  }
+  u.size = bytes.length;
+  const total = partCount(bytes.length);
+  const big = bytes.length > BIG_FILE_THRESHOLD;
+  const sliceStart = u.done;
+  while (u.done < total) {
+    // at least one part per invocation, so a slow link still moves forward
+    if (left(run) < 1 + FINISH_UNITS || (u.done > sliceStart && timeUp(run))) return 'paused';
+    const chunk = bytes.subarray(u.done * PART_SIZE, (u.done + 1) * PART_SIZE);
+    const r = big
+      ? await call(run.app, run.s, 'upload.saveBigFilePart', { file_id: u.file_id, file_part: u.done, file_total_parts: total, bytes: chunk, flags: 0 })
+      : await call(run.app, run.s, 'upload.saveFilePart', { file_id: u.file_id, file_part: u.done, bytes: chunk, flags: 0 });
+    if (!(r === true || r?._ === 'boolTrue')) throw new EitaaError('upload part ' + u.done + ' refused: ' + (r?._ ?? r));
+    u.done += 1;
+  }
+  return inputFile(u.file_id, bytes.length, fileName(p));
+}
+
+// ─── sending ────────────────────────────────────────────────────────────────
+
+/** A send; RANDOM_ID_DUPLICATE (an earlier try did get through) → null: published, id unknown. */
+async function send(run: Run, method: string, params: Record<string, unknown>): Promise<any | null> {
+  try {
+    return await call(run.app, run.s, method, params);
+  } catch (err) {
+    if (/RANDOM_ID_DUPLICATE/.test(errText(err))) return null;
+    throw err;
+  }
+}
+
+function textParams(run: Run, p: MirrorPayload) {
+  const { text, entities } = applyUsernameMap(p.text, p.entities, run.cfg.map);
+  const ents = mirrorEntities(entities);
+  return { message: text, ...(ents.length ? { entities: ents } : {}), entFlag: ents.length ? 8 : 0 };
+}
+
+const snippet = (p: MirrorPayload): string => {
+  const t = p.text.replace(/\s+/g, ' ').trim();
+  return (p.type === 'text' ? '' : TYPE_FA[p.type] + (t ? ' · ' : '')) + (t.length > 70 ? t.slice(0, 70) + '…' : t);
+};
+
+async function tellOwner(run: Run, text: string, opts: { silent?: boolean; deleteId?: number } = {}): Promise<void> {
+  try {
+    await run.app.api.sendMessage(run.app.cfg.adminId, text, {
+      disable_notification: opts.silent ?? false,
+      link_preview_options: { is_disabled: true },
+      ...(opts.deleteId ? Markup.inlineKeyboard([[Markup.button.callback('🗑 حذف از ایتا', 'mirdel:' + opts.deleteId)]]) : {}),
+    });
+  } catch (err) {
+    console.warn('⚠️ [Mirror] owner notice failed:', errText(err));
+  }
+}
+
+const manualNotice = (p: MirrorPayload, why: 'too_big' | 'unsupported', captionSent: boolean): string =>
+  (why === 'too_big'
+    ? '⚠️ فایل این پست بیشتر از ۲۰ مگابایت است و ربات تلگرام اجازه‌ی دانلودش را ندارد.'
+    : '⚠️ این نوع پست (' + (p.what ?? 'نامشخص') + ') در ایتا پشتیبانی نمی‌شود.') +
+  (captionSent ? '\nمتن/کپشن آن در ایتا منتشر شد؛ ' : '\n') + 'لطفاً ' + (why === 'too_big' ? 'فایل' : 'آن') + ' را دستی در کانال ایتا بگذارید:\n' + postLink(p);
+
+async function published(run: Run, id: number, p: MirrorPayload, ids: (number | null)[], album = 0): Promise<void> {
+  const known = ids.some((x) => typeof x === 'number');
+  const what = album ? 'آلبوم ' + album + 'تایی' + (p.text.trim() ? ' · ' + snippet({ ...p, type: 'text' }) : '') : snippet(p);
+  await tellOwner(run, '✅ پست در ایتا منتشر شد' + (what ? '\n' + what : '') + (known ? '' : '\n(شناسه‌ی پیام ایتا معلوم نشد؛ حذف از اینجا ممکن نیست)'), {
+    silent: true, deleteId: known ? id : undefined,
+  });
+}
+
+// ─── a single post ──────────────────────────────────────────────────────────
+
+async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<void> {
+  const { db } = run;
+  if (!claimed && !(await db.claim(row.id, nowMs(run), LEASE_MS))) return;
+  const p: MirrorPayload = JSON.parse(row.payload);
+  const prog = parseProgress(row.progress);
+  try {
+    let manual: 'too_big' | 'unsupported' | null = p.type === 'unsupported' ? 'unsupported' : tooBigToDownload(p) ? 'too_big' : null;
+    if (p.file && !manual && !prog.file) {
+      const r = await uploadFile(run, p, prog);
+      if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
+      if (r === 'too_big') manual = 'too_big';
+      else prog.file = r;
+    }
+    if (manual) prog.manual = true;
+    const caption = p.text.trim();
+    if (manual && !caption) {
+      await db.save(row.id, { status: 'skipped', progress: JSON.stringify(prog), lease_until: 0, error: manual }, nowMs(run));
+      await tellOwner(run, manualNotice(p, manual, false));
+      return;
+    }
+    prog.random_id ??= randomLong();
+    await db.save(row.id, { status: 'sending', progress: JSON.stringify(prog) }, nowMs(run));
+    const t = textParams(run, p);
+    const base = { flags: t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), message: t.message, random_id: prog.random_id, ...(t.entities ? { entities: t.entities } : {}) };
+    const r = manual || !p.file
+      ? await send(run, 'messages.sendMessage', base)
+      : await send(run, 'messages.sendMedia', { ...base, media: uploadedMedia(p, prog.file!) });
+    const ids = r === null ? [null] : sentIds(r, [prog.random_id]);
+    delete prog.upload;
+    await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify(ids), progress: JSON.stringify(prog), lease_until: 0, error: null }, nowMs(run));
+    if (manual) await tellOwner(run, manualNotice(p, manual, true), { deleteId: ids[0] ? row.id : undefined });
+    else await published(run, row.id, p, ids);
+  } catch (err) {
+    await failed(run, row, prog, p, err);
+  }
+}
+
+// ─── an album ───────────────────────────────────────────────────────────────
+
+async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
+  const { db } = run;
+  const group = await db.openGroup(first.tg_chat_id, first.media_group_id!);
+  if (!group.length) return;
+  const now = nowMs(run);
+  if (now - Math.max(...group.map((g) => g.created_at)) < ALBUM_WAIT_MS) return; // more items may still come
+  const leader = group[0];
+  if (leader.next_at > now) return; // backing off after an error
+  if (!(await db.claim(leader.id, now, LEASE_MS))) return;
+  if (group.length === 1) return processPost(run, leader, true);
+
+  const progs = new Map(group.map((g) => [g.id, parseProgress(g.progress)]));
+  const payloads = new Map(group.map((g) => [g.id, JSON.parse(g.payload) as MirrorPayload]));
+  const lp = progs.get(leader.id)!;
+  let current = leader;
+  try {
+    if (leader.status !== 'sending') {
+      for (const item of group) {
+        current = item;
+        const prog = progs.get(item.id)!;
+        const p = payloads.get(item.id)!;
+        if (prog.media || prog.excluded) continue;
+        if (p.type === 'unsupported' || !p.file) prog.excluded = 'unsupported';
+        else if (tooBigToDownload(p)) prog.excluded = 'too_big';
+        else {
+          const r = await uploadFile(run, p, prog);
+          if (r === 'paused') {
+            await db.save(item.id, { progress: JSON.stringify(prog) }, nowMs(run));
+            if (item.id !== leader.id) await db.save(leader.id, { lease_until: 0 }, nowMs(run));
+            else await db.save(leader.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run));
+            return;
+          }
+          if (r === 'too_big') prog.excluded = 'too_big';
+          else {
+            if (left(run) < 2 + FINISH_UNITS) return void (await db.save(leader.id, { lease_until: 0 }, nowMs(run)));
+            const m = await call(run.app, run.s, 'messages.uploadMedia', { peer: eitaaPeer(run.cfg.eitaa!), media: uploadedMedia(p, r) });
+            const media = storedMedia(m);
+            if (!media) throw new EitaaError('uploadMedia: unexpected reply ' + m?._);
+            prog.media = media;
+            delete prog.upload;
+          }
+        }
+        await db.save(item.id, { progress: JSON.stringify(prog) }, nowMs(run));
+        if (left(run) < FINISH_UNITS + 1 || timeUp(run)) return void (await db.save(leader.id, { lease_until: 0 }, nowMs(run)));
+      }
+      current = leader;
+      const included = group.filter((g) => progs.get(g.id)!.media).map((g) => g.id);
+      lp.album = { items: included, random_ids: included.map(() => randomLong()), members: group.map((g) => g.id) };
+      if (!included.length) lp.album.random_ids = [randomLong()];
+      await db.save(leader.id, { status: 'sending', progress: JSON.stringify(lp) }, nowMs(run));
+    }
+    const album = lp.album!;
+    // texts of items that couldn't go in: the first one becomes the caption when the first album item has none
+    const excluded = group.find((g) => progs.get(g.id)!.excluded && payloads.get(g.id)!.text.trim());
+    const excludedText = excluded ? payloads.get(excluded.id)! : undefined;
+    const peer = eitaaPeer(run.cfg.eitaa!);
+    let r;
+    if (!album.items.length) {
+      if (excludedText) {
+        const t = textParams(run, excludedText);
+        r = await send(run, 'messages.sendMessage', { flags: t.entFlag, peer, message: t.message, random_id: album.random_ids[0], ...(t.entities ? { entities: t.entities } : {}) });
+      }
+    } else {
+      const single = album.items.map((id, i) => {
+        const p = payloads.get(id)!;
+        const t = textParams(run, i === 0 && !p.text.trim() && excludedText ? excludedText : p);
+        return { _: 'inputSingleMedia', flags: t.entities ? 1 : 0, media: progs.get(id)!.media, random_id: album.random_ids[i], message: t.message, ...(t.entities ? { entities: t.entities } : {}) };
+      });
+      r = single.length === 1
+        ? await send(run, 'messages.sendMedia', { flags: single[0].flags ? 8 : 0, peer, media: single[0].media, message: single[0].message, random_id: single[0].random_id, ...(single[0].entities ? { entities: single[0].entities } : {}) })
+        : await send(run, 'messages.sendMultiMedia', { flags: 0, peer, multi_media: single });
+    }
+    const ids = r === undefined ? [] : r === null ? album.random_ids.map(() => null) : sentIds(r, album.random_ids);
+    const idOf = new Map<number, (number | null)[]>();
+    if (album.items.length) album.items.forEach((id, i) => idOf.set(id, [ids[i] ?? null]));
+    else if (ids.length) idOf.set(leader.id, [ids[0] ?? null]);
+    await db.markAlbumSent(group.map((g) => ({ id: g.id, ids: idOf.get(g.id) ?? [], leaderOf: g.id === leader.id ? undefined : leader.id })), nowMs(run));
+    const lead = payloads.get(album.items[0] ?? leader.id)!;
+    const caption = lead.text.trim() ? lead.text : excludedText?.text ?? '';
+    if (album.items.length || ids.length) await published(run, leader.id, { ...lead, text: caption }, ids, album.items.length > 1 ? album.items.length : 0);
+    for (const g of group) {
+      const why = progs.get(g.id)!.excluded;
+      if (why) await tellOwner(run, manualNotice(payloads.get(g.id)!, why, false));
+    }
+  } catch (err) {
+    if (current.id !== leader.id) await db.save(current.id, { progress: JSON.stringify(progs.get(current.id)) }, nowMs(run)).catch(() => {});
+    await failed(run, leader, lp, payloads.get(leader.id)!, err);
+  }
+}
+
+// ─── edits ──────────────────────────────────────────────────────────────────
+
+async function processEdit(run: Run, row: MirrorRow): Promise<void> {
+  const { db } = run;
+  if (!(await db.claim(row.id, nowMs(run), LEASE_MS))) return;
+  const p: MirrorPayload = JSON.parse(row.payload);
+  try {
+    const orig = await db.post(row.tg_chat_id, row.tg_message_id);
+    const done = (status: 'sent' | 'skipped', error: string | null = null, ids: (number | null)[] = []) =>
+      db.save(row.id, { status, error, eitaa_msg_ids: JSON.stringify(ids), lease_until: 0 }, nowMs(run));
+    if (!orig || ['failed', 'skipped', 'deleted'].includes(orig.status)) return void (await done('skipped', orig ? 'original ' + orig.status : 'no original'));
+    const op: MirrorPayload = JSON.parse(orig.payload);
+    const mediaChanged = (op.file?.file_unique_id ?? null) !== (p.file?.file_unique_id ?? null);
+    if (orig.status !== 'sent') {
+      if (orig.status === 'pending' && orig.lease_until <= nowMs(run)) {
+        // not out yet: it goes out with the new content (a new file is uploaded from scratch)
+        const keep = parseProgress(orig.progress);
+        await db.save(orig.id, { payload: JSON.stringify({ ...p, media_group_id: op.media_group_id }), ...(mediaChanged ? { progress: JSON.stringify({ member_of: keep.member_of }) } : {}) }, nowMs(run));
+        return void (await done('sent', 'merged'));
+      }
+      // being sent right now: look again in a few seconds
+      return void (await db.save(row.id, { next_at: nowMs(run) + 10_000, lease_until: 0 }, nowMs(run)));
+    }
+    const id = (JSON.parse(orig.eitaa_msg_ids ?? '[]') as (number | null)[]).find((x): x is number => typeof x === 'number');
+    if (id === undefined) return void (await done('skipped', 'no eitaa id'));
+    const t = textParams(run, p);
+    if (!t.message.trim() && op.type === 'text') return void (await done('skipped', 'empty text'));
+    try {
+      await call(run.app, run.s, 'messages.editMessage', {
+        flags: (1 << 11) | t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), id, message: t.message, ...(t.entities ? { entities: t.entities } : {}),
+      });
+    } catch (err) {
+      if (!/MESSAGE_NOT_MODIFIED/.test(errText(err))) throw err;
+    }
+    await db.save(orig.id, { payload: JSON.stringify({ ...p, media_group_id: op.media_group_id }) }, nowMs(run));
+    await done('sent', null, [id]);
+    if (mediaChanged) {
+      await tellOwner(run, '✏️ رسانه‌ی این پست در تلگرام عوض شد. در ایتا فقط متن/کپشن به‌روز شد؛ لطفاً رسانه را دستی در ایتا عوض کنید:\n' + postLink(p), { deleteId: orig.id });
+    }
+  } catch (err) {
+    await failed(run, row, {}, p, err);
+  }
+}
+
+// ─── failures ───────────────────────────────────────────────────────────────
+
+const PERMANENT = /CHANNEL_INVALID|CHANNEL_PRIVATE|CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|USER_BANNED_IN_CHANNEL|PEER_ID_INVALID|MESSAGE_TOO_LONG|MEDIA_CAPTION_TOO_LONG|MESSAGE_ID_INVALID|MESSAGE_EDIT_TIME_EXPIRED/;
+
+function hint(reason: string): string {
+  if (/CHANNEL_INVALID|CHANNEL_PRIVATE|PEER_ID_INVALID/.test(reason)) return 'کانال ایتا در دسترس نیست؛ دوباره /mirror_eitaa را بزنید (اگر اکانت ایتای منشی عوض شده، حتماً).';
+  if (/CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|USER_BANNED/.test(reason)) return 'اکانت ایتای منشی ادمین کانال ایتا نیست یا اجازه‌ی ارسال پیام ندارد.';
+  if (/CAPTION_TOO_LONG|MESSAGE_TOO_LONG/.test(reason)) return 'متن/کپشن برای ایتا خیلی بلند است؛ دستی منتشر کنید.';
+  return 'چند بار تلاش شد و نشد؛ لطفاً دستی منتشر کنید.';
+}
+
+async function failed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload, err: unknown): Promise<void> {
+  if (err instanceof BudgetExceededError) throw err;
+  const reason = errText(err);
+  const now = nowMs(run);
+  const flood = /FLOOD_WAIT_(\d+)/.exec(reason);
+  if (flood) {
+    const until = now + Math.max(Number(flood[1]), 5) * 1000;
+    await run.db.save(row.id, { progress: JSON.stringify(prog), next_at: until, lease_until: 0 }, now);
+    throw new MirrorFlood(until);
+  }
+  // the uploaded parts are gone or broken on Eitaa's side: upload again
+  if (/FILE_PART|FILE_PARTS_INVALID|FILE_ID_INVALID/.test(reason)) {
+    delete prog.upload;
+    delete prog.file;
+  }
+  const attempts = row.attempts + 1;
+  console.error('❌ [Mirror] ' + row.kind + ' ' + row.tg_message_id + ' attempt ' + attempts + ': ' + reason);
+  if (PERMANENT.test(reason) || attempts >= MAX_ATTEMPTS) {
+    await run.db.save(row.id, { status: 'failed', attempts, error: reason, progress: JSON.stringify(prog), lease_until: 0 }, now);
+    await tellOwner(run, '❌ ' + (row.kind === 'edit' ? 'ویرایش' : 'انتشار') + ' این پست در ایتا ناموفق بود.\nعلت: ' + reason + '\n' + hint(reason) + '\n' + postLink(p));
+    return;
+  }
+  await run.db.save(row.id, { attempts, error: reason, progress: JSON.stringify(prog), next_at: now + backoff(attempts), lease_until: 0 }, now);
+}

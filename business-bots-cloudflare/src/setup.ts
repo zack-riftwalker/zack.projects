@@ -6,7 +6,7 @@ import { clearBotInfoCache } from './lib/botinfo';
 import type { Db } from './lib/budget';
 
 const STORE_ALLOWED_UPDATES = ['message', 'callback_query'];
-const MONSHI_ALLOWED_UPDATES = ['message', 'callback_query', 'business_connection', 'business_message'];
+const MONSHI_ALLOWED_UPDATES = ['message', 'callback_query', 'business_connection', 'business_message', 'channel_post', 'edited_channel_post', 'my_chat_member'];
 
 interface BotReport {
   enabled: boolean;

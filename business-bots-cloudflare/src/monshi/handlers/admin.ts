@@ -112,6 +112,7 @@ export const HELP_TEXT =
   '/order_add /orders\n' +
   '/gemini_status /gemini_toggle /set_threshold faq|handoff <عدد>\n' +
   '/eitaa — اتصال منشی به ایتا\n' +
+  '/mirror — انتشار خودکار پست‌های کانال تلگرام در کانال ایتا (/mirror_setup راهنما)\n' +
   '/cancel — لغو ویزارد در حال انجام';
 
 export async function cmdStart(ctx: MonshiCtx): Promise<void> {

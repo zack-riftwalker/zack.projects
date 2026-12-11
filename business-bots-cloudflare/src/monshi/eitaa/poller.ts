@@ -7,6 +7,7 @@
 import { createApps, type Apps, type Deps } from '../../apps';
 import type { Env } from '../../env';
 import { pollEitaa } from './poll';
+import { processMirror } from '../mirror/worker';
 
 export const POLL_INTERVAL_MS = 5_000;
 // quiet this long (dead, or over a free-plan limit) → the cron polls instead
@@ -42,6 +43,14 @@ export class EitaaPoller {
       }
     } catch (err) {
       console.error('❌ [EitaaPoller] tick failed:', err instanceof Error ? err.message : err);
+    }
+    // Telegram channel → Eitaa mirror, with what the poll left of this tick's budget (a bounded slice: the next poll waits for it)
+    if (!waitMs) {
+      try {
+        await processMirror(apps.monshi);
+      } catch (err) {
+        console.error('❌ [EitaaPoller] mirror failed:', err instanceof Error ? err.message : err);
+      }
     }
     // a flood back-off is not death: the cron must not poll in its place
     await this.state.storage.put(ALIVE_UNTIL, Date.now() + waitMs + STALE_MS);

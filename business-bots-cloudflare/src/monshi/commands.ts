@@ -23,6 +23,7 @@ export const MONSHI_ADMIN_COMMANDS: { command: string; description: string }[] =
   { command: 'settings', description: '⚙️ تنظیمات' },
   { command: 'hours', description: '🕘 ساعت کاری' },
   { command: 'eitaa', description: '🔗 اتصال منشی به ایتا' },
+  { command: 'mirror', description: '🔁 انتشار کانال تلگرام در ایتا' },
   { command: 'help', description: '❔ راهنما' },
   { command: 'cancel', description: '✖️ لغو کار نیمه‌تمام' },
 ];

@@ -7,8 +7,9 @@ import { notifyAll } from './monshi/handlers/common';
 import { buildDigest } from './monshi/services/digest';
 import { runFaqLearnTick } from './monshi/services/faqLearn';
 import { announceFaqLearn } from './monshi/handlers/faqLearnAdmin';
-import { pollEitaa } from './monshi/eitaa/poll';
+import { CRON_RESERVE, pollEitaa } from './monshi/eitaa/poll';
 import { fastPollerAlive } from './monshi/eitaa/poller';
+import { processMirror } from './monshi/mirror/worker';
 import { checkStalledOrders, sendCartReminders, sendReminders } from './store/scheduler';
 import { applyPriceSchedules } from './store/priceSchedule';
 import { sweepReferralRewards } from './store/referrals';
@@ -33,9 +34,15 @@ export async function runCron(env: Env, now: Date = new Date(), deps: Deps = {})
   // Monshi on Eitaa: the fast poller (every few seconds) does it; this tick polls only when that one is down
   if (apps.monshi) {
     const monshi = apps.monshi;
+    let polled = false;
     await guarded('eitaa-poll', async () => {
-      if (!(await fastPollerAlive(env, apps))) await pollEitaa(monshi);
+      if (!(await fastPollerAlive(env, apps))) {
+        polled = true;
+        await pollEitaa(monshi);
+      }
     });
+    // the Telegram → Eitaa channel mirror runs in the fast poller too; here only when that one is down
+    if (polled) await guarded('channel-mirror', () => processMirror(monshi, { reserve: CRON_RESERVE }));
   }
 
   // Monshi: forget old «reply to a notification» links once a day (04:xx Tehran)

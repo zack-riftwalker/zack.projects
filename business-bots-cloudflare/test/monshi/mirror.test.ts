@@ -1,0 +1,540 @@
+import { describe, expect, it } from 'vitest';
+import { makeTestEnv, OWNER, type TestEnv } from '../helpers/env';
+import { callbackUpdate, textUpdate } from '../helpers/updates';
+import { one, q } from '../helpers/seed';
+import { decodeCall, eUser, fakeEitaa, state } from '../helpers/fakeEitaa';
+import { createApps } from '../../src/apps';
+import { processMirror, ALBUM_WAIT_MS, FINISH_UNITS } from '../../src/monshi/mirror/worker';
+import {
+  applyUsernameMap, extractPost, inputFile, mapUrl, mirrorEntities, partCount, PART_SIZE, postLink, sentIds, uploadedMedia, cleanUsername,
+} from '../../src/monshi/mirror/transform';
+import { EitaaPoller } from '../../src/monshi/eitaa/poller';
+
+const NOTIFY = 6001;
+const CH = { id: -1001234567890, type: 'channel', title: 'کانال من', username: 'mychan' };
+const OTHER = { id: -1009999999999, type: 'channel', title: 'دیگری' };
+const EITAA_CH = { id: '4242', access_hash: '77' };
+let uid = 90_000;
+let mid = 10;
+
+const post = (msg: any, chat: any = CH) => ({ update_id: uid++, channel_post: { message_id: msg.message_id ?? mid++, date: 1700000000, chat, ...msg } });
+const edited = (msg: any) => ({ update_id: uid++, edited_channel_post: { date: 1700000000, edit_date: 1700000100 + uid, chat: CH, ...msg } });
+
+type E = ReturnType<typeof fakeEitaa>;
+
+/** Telegram file downloads (by path) + the Eitaa fake. */
+function network(e: E, sizes: Record<string, number> = {}) {
+  const downloads: string[] = [];
+  const f = (async (input: any, init?: any) => {
+    const url = String(input);
+    if (url.includes('api.telegram.org/file/')) {
+      downloads.push(url);
+      const path = url.split('/').slice(6).join('/');
+      const id = path.replace(/^documents\//, '').replace(/\.pdf$/, '');
+      return new Response(new Uint8Array(sizes[id] ?? 1000).fill(7));
+    }
+    return e.fetch(input, init);
+  }) as typeof fetch;
+  return { fetch: f, downloads };
+}
+
+/** The send's answer: an updateMessageID per random_id of the call being answered. */
+const sentReply = (e: E, base = 500) => () => {
+  const c = decodeCall(e.calls.at(-1)!);
+  const rids: string[] = c.multi_media ? c.multi_media.map((m: any) => m.random_id) : [c.random_id];
+  return { _: 'updates', updates: rids.map((r, i) => ({ _: 'updateMessageID', id: base + i, random_id: r })), users: [], chats: [], date: 1, seq: 0 };
+};
+const OK = { _: 'boolTrue' };
+
+async function setup(opts: { sizes?: Record<string, number>; configured?: boolean } = {}) {
+  const e = fakeEitaa();
+  const net = network(e, opts.sizes);
+  const t = makeTestEnv({ store: false, notify: String(NOTIFY), fetch: net.fetch });
+  e.respond('auth.sendCode', { _: 'auth.sentCode', flags: 0, type: { _: 'auth.sentCodeTypeApp', length: 5 }, phone_code_hash: 'h1' });
+  e.respond('auth.signIn', { _: 'auth.authorization', flags: 0, token: 'TOKEN', user: eUser(69152770, 'پشتیبانی') });
+  await t.send('monshi', textUpdate(OWNER, '/eitaa_login 09137780948'));
+  e.respond('updates.getState', state(100));
+  await t.send('monshi', textUpdate(OWNER, '/eitaa_code 12345'));
+  if (opts.configured !== false) {
+    setState(t, 'mirror_tg', JSON.stringify({ id: CH.id, title: CH.title, username: CH.username }));
+    setState(t, 'mirror_eitaa', JSON.stringify(EITAA_CH));
+  }
+  t.tg.reset();
+  e.calls.length = 0;
+  return { t, e, net };
+}
+
+function setState(t: TestEnv, key: string, value: string) {
+  t.monshiDb.sqlite.prepare('INSERT OR REPLACE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run(key, value, '2026-01-01');
+}
+
+/** One worker invocation at a given (fake) time; returns its budget. */
+async function work(t: TestEnv, at = Date.now(), opts: { reserve?: number; sliceMs?: number } = {}) {
+  const apps = createApps(t.env, { ...t.deps, now: () => new Date(at) });
+  await processMirror(apps.monshi!, opts);
+  return apps.budget;
+}
+
+const rows = (t: TestEnv) => q(t.monshiDb, 'SELECT * FROM mirror_posts ORDER BY id');
+const ownerTexts = (t: TestEnv) => t.tg.texts(OWNER.id);
+
+// ─── pure parts ─────────────────────────────────────────────────────────────
+
+describe('mirror: username mapping keeps UTF-16 entity offsets right', () => {
+  const text = '🔥 سلام @tg_support عزیز\nلینک: https://t.me/tg_support و ایمیل a@tg_support.com';
+  const sub = (s: string, e: { offset: number; length: number }) => s.slice(e.offset, e.offset + e.length);
+  const mentionAt = text.indexOf('@tg_support');
+  const ents: any[] = [
+    { type: 'bold', offset: 0, length: text.length },
+    { type: 'mention', offset: mentionAt, length: 11 },
+    { type: 'italic', offset: text.indexOf('عزیز'), length: 4 },
+    { type: 'url', offset: text.indexOf('https://'), length: 'https://t.me/tg_support'.length },
+    { type: 'text_mention', offset: 0, length: 2, user: { id: 1 } },
+    { type: 'text_link', offset: text.indexOf('لینک'), length: 4, url: 'https://t.me/tg_support' },
+  ];
+
+  it('replaces @username and t.me links, moves every entity, drops text_mention, maps text_link urls', () => {
+    const r = applyUsernameMap(text, ents, { tg_support: 'eitaa_support_team' });
+    expect(r.text).toBe('🔥 سلام @eitaa_support_team عزیز\nلینک: https://eitaa.com/eitaa_support_team و ایمیل a@tg_support.com');
+    const by = (type: string) => r.entities.find((x) => x.type === type)!;
+    expect(by('bold')).toMatchObject({ offset: 0, length: r.text.length });
+    expect(sub(r.text, by('mention'))).toBe('@eitaa_support_team');
+    expect(sub(r.text, by('italic'))).toBe('عزیز');
+    expect(sub(r.text, by('url'))).toBe('https://eitaa.com/eitaa_support_team');
+    expect(sub(r.text, by('text_link'))).toBe('لینک');
+    expect((by('text_link') as any).url).toBe('https://eitaa.com/eitaa_support_team');
+    expect(r.entities.some((x) => x.type === 'text_mention')).toBe(false);
+  });
+
+  it('is case-insensitive, leaves unmapped names, e-mails and post links alone; no map = no change', () => {
+    expect(applyUsernameMap('@TG_Support @other', [], { tg_support: 'e1' }).text).toBe('@e1 @other');
+    expect(applyUsernameMap(text, ents.slice(0, 4), {}).text).toBe(text);
+    expect(mapUrl('https://t.me/tg_support/123', { tg_support: 'e' })).toBe('https://t.me/tg_support/123');
+    expect(mapUrl('t.me/tg_support', { tg_support: 'e' })).toBe('https://eitaa.com/e');
+  });
+
+  it('a shorter replacement shrinks the entity over it and shifts later ones back', () => {
+    const r = applyUsernameMap('آ @a_long_name ب', [{ type: 'bold', offset: 2, length: 12 }, { type: 'italic', offset: 15, length: 1 }], { a_long_name: 'xyz' });
+    expect(r.text).toBe('آ @xyz ب');
+    expect(r.entities).toEqual([{ type: 'bold', offset: 2, length: 4 }, { type: 'italic', offset: 7, length: 1 }]);
+  });
+
+  it('cleans usernames given as @x, x or a link', () => {
+    expect(cleanUsername('@Abc_1')).toBe('Abc_1');
+    expect(cleanUsername('https://eitaa.com/abc')).toBe('abc');
+    expect(cleanUsername('a b')).toBeNull();
+  });
+});
+
+describe('mirror: building Eitaa objects', () => {
+  it('Bot API entities → TL (spoiler/custom emoji dropped, expandable quote → quote)', () => {
+    const out = mirrorEntities([
+      { type: 'bold', offset: 0, length: 2 }, { type: 'spoiler', offset: 0, length: 1 }, { type: 'text_link', offset: 1, length: 1, url: 'https://x.ir' },
+      { type: 'expandable_blockquote' as any, offset: 0, length: 3 }, { type: 'email', offset: 0, length: 3 }, { type: 'pre', offset: 0, length: 3, language: 'js' },
+    ] as any);
+    expect(out.map((x) => x._)).toEqual(['messageEntityBold', 'messageEntityTextUrl', 'messageEntityBlockquote', 'messageEntityEmail', 'messageEntityPre']);
+  });
+
+  it('normalizes each kind of post', () => {
+    expect(extractPost({ message_id: 1, chat: CH, text: 'hi', entities: [{ type: 'bold', offset: 0, length: 2 }] })).toMatchObject({ type: 'text', text: 'hi', entities: [{ type: 'bold' }] });
+    const photo = extractPost({ message_id: 2, chat: CH, caption: 'c', photo: [{ file_id: 's', file_unique_id: 's' }, { file_id: 'L', file_unique_id: 'l', file_size: 9 }] });
+    expect(photo).toMatchObject({ type: 'photo', text: 'c', file: { file_id: 'L', file_size: 9 } });
+    expect(extractPost({ message_id: 3, chat: CH, animation: { file_id: 'a', file_unique_id: 'a' }, document: { file_id: 'a', file_unique_id: 'a' } }).type).toBe('animation');
+    expect(extractPost({ message_id: 4, chat: CH, video_note: { file_id: 'v', file_unique_id: 'v', length: 240, duration: 3 } }).file).toMatchObject({ width: 240, height: 240 });
+    expect(extractPost({ message_id: 5, chat: CH, poll: {} })).toMatchObject({ type: 'unsupported', what: 'poll' });
+    expect(extractPost({ message_id: 6, chat: CH, media_group_id: 'g1', caption: 'x', photo: [{ file_id: 'p', file_unique_id: 'p' }] }).media_group_id).toBe('g1');
+  });
+
+  it('media attributes per type', () => {
+    const f = { _: 'inputFile' };
+    const v = uploadedMedia(extractPost({ message_id: 1, chat: CH, video: { file_id: 'v', file_unique_id: 'v', duration: 5, width: 640, height: 360, mime_type: 'video/mp4' } }), f);
+    expect(v).toMatchObject({ _: 'inputMediaUploadedDocument', mime_type: 'video/mp4', attributes: [{ _: 'documentAttributeVideo', flags: 2, duration: 5, w: 640, h: 360 }, { _: 'documentAttributeFilename' }] });
+    const voice = uploadedMedia(extractPost({ message_id: 1, chat: CH, voice: { file_id: 'v', file_unique_id: 'v', duration: 4 } }), f);
+    expect(voice).toMatchObject({ mime_type: 'audio/ogg', attributes: [{ _: 'documentAttributeAudio', flags: 1 << 10, duration: 4 }] });
+    const doc = uploadedMedia(extractPost({ message_id: 1, chat: CH, document: { file_id: 'd', file_unique_id: 'd', file_name: 'a.pdf', mime_type: 'application/pdf' } }), f);
+    expect(doc).toMatchObject({ flags: 16, mime_type: 'application/pdf', attributes: [{ _: 'documentAttributeFilename', file_name: 'a.pdf' }] });
+    expect(uploadedMedia(extractPost({ message_id: 1, chat: CH, photo: [{ file_id: 'p', file_unique_id: 'p' }] }), f)).toEqual({ _: 'inputMediaUploadedPhoto', flags: 0, file: f });
+  });
+
+  it('splits into 512 KB parts; > 10 MB uses inputFileBig', () => {
+    expect(partCount(1)).toBe(1);
+    expect(partCount(PART_SIZE)).toBe(1);
+    expect(partCount(PART_SIZE + 1)).toBe(2);
+    expect(partCount(20 * 1024 * 1024)).toBe(40);
+    expect(inputFile('9', 5 * 1024 * 1024, 'a')).toMatchObject({ _: 'inputFile', parts: 10, md5_checksum: '' });
+    expect(inputFile('9', 11 * 1024 * 1024, 'a')).toMatchObject({ _: 'inputFileBig', parts: 22 });
+  });
+
+  it('reads the new ids from Updates by random_id; post links', () => {
+    expect(sentIds({ _: 'updates', updates: [{ _: 'updateMessageID', id: 8, random_id: '2' }, { _: 'updateMessageID', id: 7, random_id: '1' }] }, ['1', '2'])).toEqual([7, 8]);
+    expect(sentIds({ _: 'updateShortSentMessage', id: 3 }, ['1'])).toEqual([3]);
+    expect(sentIds({ _: 'updates', updates: [{ _: 'updateNewChannelMessage', message: { id: 9 } }] }, ['1'])).toEqual([9]);
+    expect(sentIds({ _: 'updates', updates: [] }, ['1'])).toEqual([null]);
+    expect(postLink(extractPost({ message_id: 5, chat: CH, text: 'x' }))).toBe('https://t.me/mychan/5');
+    expect(postLink(extractPost({ message_id: 5, chat: { id: -1001234 }, text: 'x' }))).toBe('https://t.me/c/1234/5');
+  });
+});
+
+// ─── queueing ───────────────────────────────────────────────────────────────
+
+describe('mirror: queueing channel posts', () => {
+  it('queues a post of the configured channel once, even when Telegram retries the webhook', async () => {
+    const { t } = await setup();
+    const u = post({ text: 'سلام' });
+    await t.send('monshi', u);
+    await t.send('monshi', u);
+    expect(rows(t)).toHaveLength(1);
+    expect(rows(t)[0]).toMatchObject({ kind: 'post', status: 'pending', tg_chat_id: CH.id });
+    expect(t.tg.calls.filter((c) => c.method.startsWith('send'))).toHaveLength(0); // the webhook only queues
+  });
+
+  it('ignores other chats, and everything while off or not configured', async () => {
+    const { t } = await setup();
+    await t.send('monshi', post({ text: 'x' }, OTHER));
+    setState(t, 'mirror_enabled', '0');
+    await t.send('monshi', post({ text: 'y' }));
+    expect(rows(t)).toHaveLength(0);
+    const { t: t2 } = await setup({ configured: false });
+    await t2.send('monshi', post({ text: 'z' }));
+    expect(rows(t2)).toHaveLength(0);
+  });
+
+  it('the owner making the bot a channel admin sets the source channel; someone else does not', async () => {
+    const { t } = await setup({ configured: false });
+    const member = (from: number, status: string) => ({
+      update_id: uid++, my_chat_member: { chat: CH, from: { id: from, is_bot: false, first_name: 'x' }, date: 1, old_chat_member: { status: 'left', user: { id: 1, is_bot: true, first_name: 'b' } }, new_chat_member: { status, user: { id: 1, is_bot: true, first_name: 'b' } } },
+    });
+    await t.send('monshi', member(777, 'administrator'));
+    expect(q(t.monshiDb, "SELECT 1 FROM app_state WHERE key = 'mirror_tg'")).toHaveLength(0);
+    await t.send('monshi', member(OWNER.id, 'administrator'));
+    expect(JSON.parse(one(t.monshiDb, "SELECT value FROM app_state WHERE key = 'mirror_tg'").value)).toMatchObject({ id: CH.id, username: 'mychan' });
+    expect(ownerTexts(t).at(-1)).toContain('/mirror_eitaa');
+    await t.send('monshi', member(OWNER.id, 'left'));
+    expect(ownerTexts(t).at(-1)).toContain('دیگر ادمین');
+  });
+
+  it('/mirror_setup + a forwarded channel post sets the source', async () => {
+    const { t } = await setup({ configured: false });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_setup'));
+    expect(ownerTexts(t).at(-1)).toContain('/mirror_eitaa');
+    const fwd = textUpdate(OWNER, 'یک پست');
+    fwd.message.forward_origin = { type: 'channel', chat: CH, message_id: 3, date: 1 };
+    await t.send('monshi', fwd);
+    expect(JSON.parse(one(t.monshiDb, "SELECT value FROM app_state WHERE key = 'mirror_tg'").value).id).toBe(CH.id);
+  });
+
+  it('/mirror_eitaa resolves the channel and stores its id + access hash', async () => {
+    const { t, e } = await setup({ configured: false });
+    e.respond('contacts.resolveUsername', {
+      _: 'contacts.resolvedPeer', peer: { _: 'peerChannel', channel_id: '4242' }, users: [],
+      chats: [{ _: 'channel', flags: (1 << 13) | (1 << 6) | 1 | 32, creator: true, id: '4242', access_hash: '77', title: 'کانال ایتا', username: 'ech', photo: { _: 'chatPhotoEmpty' }, date: 1 }],
+    });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_eitaa @ech'));
+    expect(decodeCall(e.calls[0])).toMatchObject({ username: 'ech' });
+    expect(JSON.parse(one(t.monshiDb, "SELECT value FROM app_state WHERE key = 'mirror_eitaa'").value)).toMatchObject({ id: '4242', access_hash: '77', username: 'ech' });
+    expect(ownerTexts(t).at(-1)).toContain('✅ کانال ایتا ثبت شد');
+  });
+
+  it('/mirror_map adds, lists and /mirror_unmap removes', async () => {
+    const { t } = await setup();
+    await t.send('monshi', textUpdate(OWNER, '/mirror_map @TG_Sup @eitaa_sup'));
+    await t.send('monshi', textUpdate(OWNER, '/mirror_map'));
+    expect(ownerTexts(t).at(-1)).toContain('@tg_sup → @eitaa_sup');
+    await t.send('monshi', textUpdate(OWNER, '/mirror_unmap @tg_sup'));
+    expect(JSON.parse(one(t.monshiDb, "SELECT value FROM app_state WHERE key = 'mirror_map'").value)).toEqual({});
+  });
+});
+
+// ─── publishing ─────────────────────────────────────────────────────────────
+
+describe('mirror: publishing on Eitaa', () => {
+  it('a text post goes to the Eitaa channel with formatting and mapped usernames; the owner gets a silent notice with a delete button', async () => {
+    const { t, e } = await setup();
+    setState(t, 'mirror_map', JSON.stringify({ tg_sup: 'e_sup' }));
+    await t.send('monshi', post({ text: 'سلام 🌟 @tg_sup', entities: [{ type: 'bold', offset: 0, length: 4 }, { type: 'mention', offset: 8, length: 7 }] }));
+    e.respond('messages.sendMessage', sentReply(e, 900));
+    await work(t);
+    expect(e.methods()).toEqual(['messages.sendMessage']);
+    const c = decodeCall(e.calls[0]);
+    expect(c.peer).toMatchObject({ _: 'inputPeerChannel', channel_id: '4242', access_hash: '77' });
+    expect(c.message).toBe('سلام 🌟 @e_sup');
+    expect(c.entities.map((x: any) => [x._, x.offset, x.length])).toEqual([['messageEntityBold', 0, 4], ['messageEntityMention', 8, 6]]);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[900]' });
+    const notice = t.tg.of('sendMessage', OWNER.id).at(-1)!;
+    expect(notice.payload.text).toContain('✅ پست در ایتا منتشر شد');
+    expect(notice.payload.disable_notification).toBe(true);
+    expect(JSON.stringify(notice.payload.reply_markup)).toContain('mirdel:' + rows(t)[0].id);
+    // nothing left: the next tick does no Eitaa call
+    await work(t);
+    expect(e.calls).toHaveLength(1);
+  });
+
+  it('a photo is downloaded from Telegram, uploaded in parts and sent as inputMediaUploadedPhoto with its caption', async () => {
+    const { t, e, net } = await setup({ sizes: { P1: 700_000 } });
+    await t.send('monshi', post({ caption: 'عکس', photo: [{ file_id: 's', file_unique_id: 's' }, { file_id: 'P1', file_unique_id: 'p1', file_size: 700_000 }] }));
+    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('messages.sendMedia', sentReply(e, 31));
+    await work(t);
+    expect(t.tg.of('getFile')[0].payload.file_id).toBe('P1');
+    expect(net.downloads).toHaveLength(1);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'upload.saveFilePart', 'messages.sendMedia']);
+    const parts = e.calls.slice(0, 2).map(decodeCall);
+    expect(parts.map((p) => p.file_part)).toEqual([0, 1]);
+    expect(parts[0].bytes.length).toBe(PART_SIZE);
+    expect(parts[1].bytes.length).toBe(700_000 - PART_SIZE);
+    expect(parts[0].file_id).toBe(parts[1].file_id);
+    const send = decodeCall(e.calls[2]);
+    expect(send.media).toMatchObject({ _: 'inputMediaUploadedPhoto', file: { _: 'inputFile', parts: 2, id: parts[0].file_id } });
+    expect(send.message).toBe('عکس');
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[31]' });
+  });
+
+  it('a file over 10 MB uses saveBigFilePart and resumes across invocations within the 50-call budget', async () => {
+    const size = 11 * 1024 * 1024; // 22 parts
+    const { t, e, net } = await setup({ sizes: { BIG: size } });
+    await t.send('monshi', post({ caption: 'فایل', document: { file_id: 'BIG', file_unique_id: 'big', file_size: size, file_name: 'a.zip', mime_type: 'application/zip' } }));
+    e.respond('upload.saveBigFilePart', ...Array.from({ length: 22 }, () => OK));
+    e.respond('messages.sendMedia', sentReply(e, 44));
+    const b1 = await work(t, Date.now(), { reserve: 30 }); // leaves ~20 calls: not enough for 22 parts
+    expect(b1.used).toBeLessThanOrEqual(50 - 30);
+    const done1 = e.methods().filter((m) => m === 'upload.saveBigFilePart').length;
+    expect(done1).toBeGreaterThan(0);
+    expect(done1).toBeLessThan(22);
+    expect(rows(t)[0].status).toBe('pending');
+    expect(JSON.parse(rows(t)[0].progress).upload.done).toBe(done1);
+    const b2 = await work(t, Date.now() + 1000);
+    expect(b2.used).toBeLessThanOrEqual(50);
+    const parts = e.calls.filter((c) => c.method === 'upload.saveBigFilePart').map(decodeCall);
+    expect(parts.map((p) => p.file_part)).toEqual(Array.from({ length: 22 }, (_x, i) => i));
+    expect(new Set(parts.map((p) => p.file_id)).size).toBe(1);
+    expect(parts.every((p) => p.file_total_parts === 22)).toBe(true);
+    expect(t.tg.of('getFile')).toHaveLength(1); // the file path is kept between invocations
+    expect(net.downloads).toHaveLength(2);
+    const send = decodeCall(e.calls.at(-1)!);
+    expect(send.media).toMatchObject({ _: 'inputMediaUploadedDocument', flags: 16, mime_type: 'application/zip', file: { _: 'inputFileBig', parts: 22 } });
+    expect(rows(t)[0].status).toBe('sent');
+  });
+
+  it('a file over 20 MB: only the caption is posted and the owner is told to post the file by hand', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ message_id: 77, caption: 'ویدیو جدید', video: { file_id: 'V', file_unique_id: 'v', file_size: 25 * 1024 * 1024 } }));
+    e.respond('messages.sendMessage', sentReply(e, 70));
+    await work(t);
+    expect(t.tg.of('getFile')).toHaveLength(0);
+    expect(e.methods()).toEqual(['messages.sendMessage']);
+    expect(decodeCall(e.calls[0]).message).toBe('ویدیو جدید');
+    const last = ownerTexts(t).at(-1)!;
+    expect(last).toContain('۲۰ مگابایت');
+    expect(last).toContain('https://t.me/mychan/77');
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[70]' });
+
+    // no caption: nothing to post, the owner is told
+    await t.send('monshi', post({ video: { file_id: 'V2', file_unique_id: 'v2', file_size: 30 * 1024 * 1024 } }));
+    await work(t);
+    expect(e.calls).toHaveLength(1);
+    expect(rows(t)[1].status).toBe('skipped');
+    expect(ownerTexts(t).at(-1)).toContain('دستی');
+  });
+
+  it('getFile «file is too big» (size unknown in the update) takes the same path', async () => {
+    const { t, e } = await setup();
+    t.tg.fail('getFile', () => true, 400, 'Bad Request: file is too big');
+    await t.send('monshi', post({ caption: 'c', document: { file_id: 'D', file_unique_id: 'd' } }));
+    e.respond('messages.sendMessage', sentReply(e, 1));
+    await work(t);
+    expect(e.methods()).toEqual(['messages.sendMessage']);
+    expect(ownerTexts(t).at(-1)).toContain('۲۰ مگابایت');
+  });
+
+  it('an album waits for its siblings, then goes out as one sendMultiMedia; each item keeps its own Eitaa id', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ message_id: 201, media_group_id: 'G', caption: 'آلبوم', photo: [{ file_id: 'A', file_unique_id: 'a' }] }));
+    await t.send('monshi', post({ message_id: 202, media_group_id: 'G', photo: [{ file_id: 'B', file_unique_id: 'b' }] }));
+    await work(t);
+    expect(e.calls).toHaveLength(0); // still collecting
+    const media = (id: string) => ({ _: 'messageMediaPhoto', flags: 1, photo: { _: 'photo', flags: 0, id, access_hash: '9' + id, file_reference: [1, 2, 3], date: 1, sizes: [], dc_id: 1 } });
+    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('messages.uploadMedia', media('61'), media('62'));
+    e.respond('messages.sendMultiMedia', sentReply(e, 300));
+    await work(t, Date.now() + ALBUM_WAIT_MS + 1000);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.uploadMedia', 'upload.saveFilePart', 'messages.uploadMedia', 'messages.sendMultiMedia']);
+    const multi = decodeCall(e.calls[4]).multi_media;
+    expect(multi.map((m: any) => m.media.id.id)).toEqual(['61', '62']);
+    expect(multi.map((m: any) => m.message)).toEqual(['آلبوم', '']);
+    const [r1, r2] = rows(t);
+    expect([r1.eitaa_msg_ids, r2.eitaa_msg_ids]).toEqual(['[300]', '[301]']);
+    expect(JSON.parse(r2.progress).member_of).toBe(r1.id);
+    const notices = ownerTexts(t).filter((x) => x.includes('منتشر شد'));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('آلبوم 2تایی');
+  });
+
+  it('an unsupported post (poll) is not sent; the owner is told', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ poll: { id: '1', question: 'q', options: [] } }));
+    await work(t);
+    expect(e.calls).toHaveLength(0);
+    expect(rows(t)[0].status).toBe('skipped');
+    expect(ownerTexts(t).at(-1)).toContain('پشتیبانی نمی‌شود');
+  });
+});
+
+describe('mirror: no double posts, retries, flood', () => {
+  it('a send whose answer was lost is retried with the same random_id; RANDOM_ID_DUPLICATE counts as sent', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'یک بار' }));
+    // no answer queued → network error after the row was marked «sending»
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1 });
+    e.respond('messages.sendMessage', { _: 'rpc_error', error_code: 400, error_message: 'RANDOM_ID_DUPLICATE' });
+    await work(t, Date.now() + 60_000);
+    const sends = e.calls.filter((c) => c.method === 'messages.sendMessage').map(decodeCall);
+    expect(sends).toHaveLength(2);
+    expect(sends[0].random_id).toBe(sends[1].random_id);
+    expect(rows(t)[0].status).toBe('sent');
+  });
+
+  it('a claimed row is not worked on by a second worker at the same time', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'x' }));
+    const now = Date.now();
+    t.monshiDb.sqlite.prepare('UPDATE mirror_posts SET lease_until = ?').run(now + 60_000);
+    await work(t, now);
+    expect(e.calls).toHaveLength(0);
+  });
+
+  it('FLOOD_WAIT pauses the mirror for that long', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'x' }));
+    e.respond('messages.sendMessage', { _: 'rpc_error', error_code: 420, error_message: 'FLOOD_WAIT_120' });
+    const now = Date.now();
+    await work(t, now);
+    expect(rows(t)[0]).toMatchObject({ attempts: 0 });
+    expect(Number(one(t.monshiDb, "SELECT value FROM app_state WHERE key = 'mirror_flood_until'").value)).toBeGreaterThanOrEqual(now + 120_000);
+    await work(t, now + 60_000);
+    expect(e.calls).toHaveLength(1);
+    e.respond('messages.sendMessage', sentReply(e));
+    await work(t, now + 121_000);
+    expect(rows(t)[0].status).toBe('sent');
+  });
+
+  it('no admin rights on the Eitaa channel → fails at once and the owner is told why (in Persian)', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'x' }));
+    e.respond('messages.sendMessage', { _: 'rpc_error', error_code: 403, error_message: 'CHAT_WRITE_FORBIDDEN' });
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'failed', error: 'CHAT_WRITE_FORBIDDEN' });
+    expect(ownerTexts(t).at(-1)).toContain('ادمین کانال ایتا نیست');
+  });
+
+  it('transient errors back off and give up after the last attempt', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'x' }));
+    let at = Date.now();
+    for (let i = 0; i < 6; i++) {
+      e.respond('messages.sendMessage', { _: 'rpc_error', error_code: 500, error_message: 'INTERNAL' });
+      await work(t, at);
+      at += 15 * 60_000;
+    }
+    expect(rows(t)[0]).toMatchObject({ status: 'failed', attempts: 6 });
+    expect(ownerTexts(t).at(-1)).toContain('ناموفق');
+  });
+});
+
+describe('mirror: edits and deletes', () => {
+  async function sent() {
+    const s = await setup();
+    await s.t.send('monshi', post({ message_id: 501, text: 'نسخه ۱' }));
+    s.e.respond('messages.sendMessage', sentReply(s.e, 800));
+    await work(s.t);
+    s.e.calls.length = 0;
+    s.t.tg.reset();
+    return s;
+  }
+
+  it('an edit of a published post edits the mapped Eitaa message', async () => {
+    const { t, e } = await sent();
+    const u = edited({ message_id: 501, text: 'نسخه ۲', entities: [{ type: 'italic', offset: 0, length: 4 }] });
+    await t.send('monshi', u);
+    await t.send('monshi', u); // retried webhook
+    e.respond('messages.editMessage', { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 0 });
+    await work(t);
+    expect(e.methods()).toEqual(['messages.editMessage']);
+    expect(decodeCall(e.calls[0])).toMatchObject({ id: 800, message: 'نسخه ۲', peer: { _: 'inputPeerChannel' } });
+    expect(rows(t).filter((r) => r.kind === 'edit')).toHaveLength(1);
+    expect(JSON.parse(rows(t)[0].payload).text).toBe('نسخه ۲');
+  });
+
+  it('a changed media only updates the caption and tells the owner', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ message_id: 601, caption: 'a', document: { file_id: 'D', file_unique_id: 'd1' } }));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 10));
+    await work(t);
+    await t.send('monshi', edited({ message_id: 601, caption: 'b', document: { file_id: 'D2', file_unique_id: 'd2' } }));
+    e.respond('messages.editMessage', { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 0 });
+    await work(t);
+    expect(e.methods().filter((m) => m !== 'upload.saveFilePart' && m !== 'messages.sendMedia')).toEqual(['messages.editMessage']);
+    expect(ownerTexts(t).at(-1)).toContain('رسانه را دستی');
+  });
+
+  it('an edit before the post went out is merged: the post goes out once, with the new text', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ message_id: 701, text: 'قدیم' }));
+    const now = Date.now();
+    t.monshiDb.sqlite.prepare('UPDATE mirror_posts SET next_at = ?').run(now + 30_000); // e.g. backing off after an error
+    await t.send('monshi', edited({ message_id: 701, text: 'جدید' }));
+    await work(t, now);
+    expect(e.calls).toHaveLength(0);
+    e.respond('messages.sendMessage', sentReply(e));
+    await work(t, now + 31_000);
+    expect(e.methods()).toEqual(['messages.sendMessage']);
+    expect(decodeCall(e.calls[0]).message).toBe('جدید');
+    expect(rows(t).map((r) => r.status)).toEqual(['sent', 'sent']);
+  });
+
+  it('the owner deletes a mirrored post from Eitaa (with a confirmation); a notify account cannot', async () => {
+    const { t, e } = await sent();
+    const id = rows(t)[0].id;
+    await t.send('monshi', callbackUpdate({ id: NOTIFY }, 'mirdelok:' + id));
+    expect(e.calls).toHaveLength(0);
+    await t.send('monshi', callbackUpdate(OWNER, 'mirdel:' + id));
+    expect(ownerTexts(t).at(-1)).toContain('حذف شود؟');
+    expect(e.calls).toHaveLength(0);
+    e.respond('channels.deleteMessages', { _: 'messages.affectedMessages', pts: 1, pts_count: 1 });
+    await t.send('monshi', callbackUpdate(OWNER, 'mirdelok:' + id));
+    expect(e.methods()).toEqual(['channels.deleteMessages']);
+    expect(decodeCall(e.calls[0])).toMatchObject({ channel: { _: 'inputChannel', channel_id: '4242' }, id: [800] });
+    expect(rows(t)[0].status).toBe('deleted');
+    await t.send('monshi', callbackUpdate(OWNER, 'mirdelok:' + id));
+    expect(e.calls).toHaveLength(1); // not again
+  });
+
+  it('/mirror shows the status and the last posts with delete buttons', async () => {
+    const { t } = await sent();
+    await t.send('monshi', textUpdate(OWNER, '/mirror'));
+    const r = t.tg.of('sendMessage', OWNER.id).at(-1)!;
+    expect(r.payload.text).toContain('✅ روشن');
+    expect(r.payload.text).toContain('نسخه ۱');
+    expect(JSON.stringify(r.payload.reply_markup)).toContain('mirdel:' + rows(t)[0].id);
+  });
+});
+
+describe('mirror: runs in the fast poller', () => {
+  it('each alarm tick publishes due posts after the poll', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'از پولر' }));
+    const data = new Map<string, any>();
+    let alarm: number | null = null;
+    const st: any = { storage: { get: async (k: string) => data.get(k), put: async (k: string, v: any) => void data.set(k, v), getAlarm: async () => alarm, setAlarm: async (a: number) => void (alarm = a) } };
+    e.respond('updates.getDifference', { _: 'updates.differenceEmpty', date: 1, seq: 0 });
+    e.respond('messages.sendMessage', sentReply(e));
+    await new EitaaPoller(st, t.env, t.deps).alarm();
+    expect(e.methods()).toEqual(['updates.getDifference', 'messages.sendMessage']);
+    expect(rows(t)[0].status).toBe('sent');
+  });
+
+  it('keeps room for finishing a send', () => {
+    expect(FINISH_UNITS).toBeGreaterThanOrEqual(4);
+  });
+});

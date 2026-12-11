@@ -12,6 +12,7 @@ import * as faqAdmin from './handlers/faqAdmin';
 import * as faqLearnAdmin from './handlers/faqLearnAdmin';
 import * as orderAdmin from './handlers/orderAdmin';
 import * as eitaaAdmin from './handlers/eitaaAdmin';
+import * as mirrorAdmin from './handlers/mirrorAdmin';
 import type { MonshiCtx, MonshiSession } from './types';
 
 /**
@@ -64,6 +65,10 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
   bot.on('business_connection', onBusinessConnection);
   bot.on('business_message', onBusinessMessage);
 
+  // Telegram channel → Eitaa mirror: posts of the configured channel are queued; the bot joining a channel as admin
+  bot.on(['channel_post', 'edited_channel_post'], mirrorAdmin.onChannelPost);
+  bot.on('my_chat_member', mirrorAdmin.onMyChatMember);
+
   // A reply to a handoff notification (owner or notify accounts) is forwarded to the customer; anything else falls
   // through. Must come BEFORE `const owner = bot.filter(...)`: that sub-composer sits in the chain from the moment it
   // is created, so the handlers added to it later (incl. the owner's free-text handler) would otherwise run first.
@@ -107,6 +112,13 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
     ['eitaa_login', eitaaAdmin.cmdEitaaLogin],
     ['eitaa_code', eitaaAdmin.cmdEitaaCode],
     ['eitaa_logout', eitaaAdmin.cmdEitaaLogout],
+    ['mirror', mirrorAdmin.cmdMirror],
+    ['mirror_setup', mirrorAdmin.cmdMirrorSetup],
+    ['mirror_eitaa', mirrorAdmin.cmdMirrorEitaa],
+    ['mirror_on', mirrorAdmin.cmdMirrorOn],
+    ['mirror_off', mirrorAdmin.cmdMirrorOff],
+    ['mirror_map', mirrorAdmin.cmdMirrorMap],
+    ['mirror_unmap', mirrorAdmin.cmdMirrorUnmap],
   ];
   for (const [name, handler] of commands) owner.command(name, async (ctx) => { await handler(ctx); });
 
@@ -127,6 +139,10 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
   bot.callbackQuery(/^st_/, admin.onSettingsCallback);
   bot.callbackQuery(/^hfaq:/, replyBridge.onHandoffFaqCallback);
   bot.callbackQuery(/^wiz_cancel$/, onWizardCancel);
+  bot.callbackQuery(/^mirdel(ok|no)?:/, mirrorAdmin.onMirrorCallback);
+
+  // /mirror_setup: a post forwarded from the channel identifies it (before the free-text handler: a forwarded text post is text)
+  owner.on('message', mirrorAdmin.onOwnerForward);
 
   // Plain owner text while waiting for typed input (custom hours / FAQ text / …)
   owner.on('message:text', async (ctx, next) => {

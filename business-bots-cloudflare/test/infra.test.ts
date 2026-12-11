@@ -66,7 +66,7 @@ describe('/setup', () => {
     const store = hooks.find((h) => h.token === STORE_TOKEN)!.payload;
     const monshi = hooks.find((h) => h.token === MONSHI_TOKEN)!.payload;
     expect(store).toMatchObject({ url: 'https://x.test/tg/store', secret_token: SECRET, max_connections: 1, allowed_updates: ['message', 'callback_query'] });
-    expect(monshi).toMatchObject({ url: 'https://x.test/tg/monshi', secret_token: SECRET, max_connections: 3, allowed_updates: ['message', 'callback_query', 'business_connection', 'business_message'] });
+    expect(monshi).toMatchObject({ url: 'https://x.test/tg/monshi', secret_token: SECRET, max_connections: 3, allowed_updates: ['message', 'callback_query', 'business_connection', 'business_message', 'channel_post', 'edited_channel_post', 'my_chat_member'] });
     expect(report.store).toMatchObject({ enabled: true, ok: true, username: 'store_bot', webhook: 'https://x.test/tg/store', problems: [] });
     expect(report.monshi).toMatchObject({ enabled: true, ok: true, gemini: true });
     expect(JSON.parse(one(t.storeDb, "SELECT value FROM app_state WHERE key='bot_info'").value).username).toBe('store_bot');
