@@ -1,0 +1,95 @@
+/**
+ * /mirror_debug: finds out how Eitaa accepts an uploaded photo from this Worker. A tiny generated JPEG is sent to the
+ * account's own Saved Messages (inputPeerSelf: nothing public) in several ways, stopping at the first that works; the
+ * owner gets each way's raw answer. The test message is deleted again. Each way costs 2–3 calls (+1 delete).
+ */
+import type { MonshiApp } from '../../apps';
+import { call, randomLong, UPLOAD_ENDPOINTS } from '../eitaa/client';
+import type { EitaaSession } from '../eitaa/session';
+import { sentIds, storedMedia } from './transform';
+
+const API_HOST = 'https://hasan.eitaa.ir/eitaa/';
+
+// 16×16 orange JPEG (633 bytes)
+const JPEG_B64 =
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDoaKKK+RPXP//Z';
+export const DEBUG_JPEG = Uint8Array.from(atob(JPEG_B64), (c) => c.charCodeAt(0));
+
+export interface Variant {
+  name: string;
+  /** host for the file part */
+  partHost: 'upload' | 'api';
+  /** send peer + totalFileSize with the part */
+  extra: boolean;
+  /** host for uploadMedia / sendMedia */
+  sendHost: 'upload' | 'api';
+  media: 'photo' | 'document' | 'uploadMedia';
+}
+
+/** Most likely first (the fix in production), the old ways last for comparison. */
+export const VARIANTS: Variant[] = [
+  { name: 'A: part→upload host (peer+size), sendMedia→same upload host, photo', partHost: 'upload', extra: true, sendHost: 'upload', media: 'photo' },
+  { name: 'B: like A without peer/size (flags 0)', partHost: 'upload', extra: false, sendHost: 'upload', media: 'photo' },
+  { name: 'C: like A, as document image/jpeg', partHost: 'upload', extra: true, sendHost: 'upload', media: 'document' },
+  { name: 'D: like A, uploadMedia on the upload host → sendMedia(inputMediaPhoto) on hasan', partHost: 'upload', extra: true, sendHost: 'upload', media: 'uploadMedia' },
+  { name: 'E: part→hasan, sendMedia→hasan', partHost: 'api', extra: true, sendHost: 'api', media: 'photo' },
+  { name: 'F: part→upload host, sendMedia→hasan (the failing production way)', partHost: 'upload', extra: true, sendHost: 'api', media: 'photo' },
+];
+
+export interface VariantResult { name: string; ok: boolean; detail: string }
+
+const short = (x: unknown): string => (x instanceof Error ? x.message : typeof x === 'object' ? String((x as any)?._ ?? JSON.stringify(x)) : String(x)).slice(0, 180);
+
+async function tryVariant(app: MonshiApp, s: EitaaSession, v: Variant, host: string): Promise<VariantResult & { msgId?: number }> {
+  const fileId = randomLong();
+  const partHost = v.partHost === 'upload' ? host : API_HOST;
+  const sendHost = v.sendHost === 'upload' ? host : API_HOST;
+  const extra = v.extra ? { flags: 3, peer: { _: 'peerUser', user_id: s.me.id }, totalFileSize: DEBUG_JPEG.length } : { flags: 0 };
+  let step = 'saveFilePart';
+  try {
+    const part = await call(app, s, 'upload.saveFilePart', { file_id: fileId, file_part: 0, bytes: DEBUG_JPEG, ...extra }, partHost);
+    if (!(part === true || part?._ === 'boolTrue')) return { name: v.name, ok: false, detail: 'saveFilePart → ' + short(part) };
+    const file = { _: 'inputFile', id: fileId, parts: 1, name: 'mirror_debug.jpg', md5_checksum: '' };
+    let media: Record<string, unknown> = v.media === 'document'
+      ? { _: 'inputMediaUploadedDocument', flags: 0, file, mime_type: 'image/jpeg', attributes: [{ _: 'documentAttributeFilename', file_name: 'mirror_debug.jpg' }] }
+      : { _: 'inputMediaUploadedPhoto', flags: 0, file };
+    let finalHost = sendHost;
+    if (v.media === 'uploadMedia') {
+      step = 'uploadMedia';
+      const m = await call(app, s, 'messages.uploadMedia', { peer: { _: 'inputPeerSelf' }, media }, sendHost);
+      const stored = storedMedia(m);
+      if (!stored) return { name: v.name, ok: false, detail: 'uploadMedia → ' + short(m) };
+      media = stored;
+      finalHost = API_HOST;
+    }
+    step = 'sendMedia';
+    const rid = randomLong();
+    const r = await call(app, s, 'messages.sendMedia', { flags: 0, peer: { _: 'inputPeerSelf' }, media, message: '🧪 mirror_debug', random_id: rid }, finalHost);
+    const id = sentIds(r, [rid])[0] ?? undefined;
+    return { name: v.name, ok: true, detail: 'sendMedia → ' + short(r) + (id ? ' (id ' + id + ')' : ''), msgId: id };
+  } catch (err) {
+    return { name: v.name, ok: false, detail: step + ' ✗ ' + short(err) };
+  }
+}
+
+/** Runs the variants in order until one works; deletes that test message. */
+export async function runMirrorDebug(app: MonshiApp, s: EitaaSession): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
+  // one upload host for the whole run, so «same host» really is the same host
+  const host = UPLOAD_ENDPOINTS[Math.floor(Math.random() * UPLOAD_ENDPOINTS.length)];
+  const results: VariantResult[] = [];
+  let deleted: boolean | undefined;
+  for (const v of VARIANTS) {
+    if (app.apps.budget.remaining() < 6) {
+      results.push({ name: v.name, ok: false, detail: 'skipped (out of this request\'s call budget)' });
+      continue;
+    }
+    const r = await tryVariant(app, s, v, host);
+    results.push({ name: r.name, ok: r.ok, detail: r.detail });
+    if (!r.ok) continue;
+    if (r.msgId) {
+      deleted = await call(app, s, 'messages.deleteMessages', { flags: 1, id: [r.msgId] }).then(() => true, () => false);
+    }
+    break;
+  }
+  return { host, results, deleted };
+}

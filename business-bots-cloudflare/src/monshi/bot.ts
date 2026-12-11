@@ -121,6 +121,7 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
     ['mirror_unmap', mirrorAdmin.cmdMirrorUnmap],
     ['mirror_post', mirrorAdmin.cmdMirrorPost],
     ['mirror_last', mirrorAdmin.cmdMirrorLast],
+    ['mirror_debug', mirrorAdmin.cmdMirrorDebug],
   ];
   for (const [name, handler] of commands) owner.command(name, async (ctx) => { await handler(ctx); });
 

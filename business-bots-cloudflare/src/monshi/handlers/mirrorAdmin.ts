@@ -8,6 +8,7 @@ import { call } from '../eitaa/client';
 import { loadSession } from '../eitaa/session';
 import { eitaaInputChannel, K_EITAA, K_ENABLED, K_FLOOD, K_MAP, K_TG, loadMirrorConfig, type EitaaChannel, type TgChannel } from '../mirror/config';
 import { MirrorDb } from '../mirror/db';
+import { runMirrorDebug } from '../mirror/debug';
 import { MAX_LAST, mirrorLast, mirrorOne, parsePostRef } from '../mirror/backfill';
 import { cleanUsername, extractPost, TYPE_FA, type MirrorPayload } from '../mirror/transform';
 import type { MonshiCtx } from '../types';
@@ -245,6 +246,22 @@ export async function cmdMirrorLast(ctx: MonshiCtx): Promise<void> {
     (r.unsafe.length ? '\n⚠️ آلبوم ' + r.unsafe.join('، ') + ' شاید قبلاً به ایتا رسیده باشد؛ دوباره فرستاده نشد.' : '') +
     (r.exists ? '\n' + r.exists + ' پیام قبلاً منتشر شده یا در صف بود.' : '') +
     (r.failed.length ? '\n⚠️ خوانده نشد: ' + r.failed.join('، ') : ''));
+}
+
+/** /mirror_debug: tries the ways of sending a photo to the owner's own Saved Messages in Eitaa and reports each answer. */
+export async function cmdMirrorDebug(ctx: MonshiCtx): Promise<void> {
+  const s = await loadSession(ctx.app);
+  if (!s) return void (await ctx.reply('❌ اول اکانت ایتا را وصل کنید: /eitaa'));
+  await ctx.reply('🧪 آزمایش ارسال عکس به Saved Messages ایتای خودتان (عمومی نیست)…');
+  const r = await runMirrorDebug(ctx.app, s);
+  const ok = r.results.find((x) => x.ok);
+  await ctx.reply(
+    '🧪 نتیجه‌ی آزمایش آپلود ایتا (upload host: ' + r.host.replace(/^https:\/\//, '').replace(/\/.*$/, '') + ')\n\n' +
+    r.results.map((x) => (x.ok ? '✅ ' : '❌ ') + x.name + '\n   ' + x.detail).join('\n') +
+    '\n\n' + (ok ? '✅ روش موفق پیدا شد' + (r.deleted ? ' (پیام آزمایشی پاک شد).' : r.deleted === false ? ' (پیام آزمایشی پاک نشد؛ دستی پاکش کنید).' : '.') : '❌ هیچ روشی موفق نشد.') +
+    '\nاین پیام را برای پشتیبانی/توسعه‌دهنده بفرستید.',
+    { link_preview_options: { is_disabled: true } },
+  );
 }
 
 // ─── delete buttons ─────────────────────────────────────────────────────────

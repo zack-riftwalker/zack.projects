@@ -179,9 +179,9 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<R
 // ─── sending ────────────────────────────────────────────────────────────────
 
 /** A send; RANDOM_ID_DUPLICATE (an earlier try did get through) → null: published, id unknown. */
-async function send(run: Run, method: string, params: Record<string, unknown>): Promise<any | null> {
+async function send(run: Run, method: string, params: Record<string, unknown>, endpoint?: string): Promise<any | null> {
   try {
-    return await call(run.app, run.s, method, params);
+    return await call(run.app, run.s, method, params, endpoint);
   } catch (err) {
     if (/RANDOM_ID_DUPLICATE/.test(errText(err))) return null;
     throw err;
@@ -254,7 +254,8 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
     const base = { flags: t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), message: t.message, random_id: prog.random_id, ...(t.entities ? { entities: t.entities } : {}) };
     const r = manual || !p.file
       ? await send(run, 'messages.sendMessage', base)
-      : await send(run, 'messages.sendMedia', { ...base, media: uploadedMedia(p, prog.file!) });
+      // on the upload host that holds the parts: Eitaa keeps them on the instance that received them
+      : await send(run, 'messages.sendMedia', { ...base, media: uploadedMedia(p, prog.file!) }, uploadEndpoint(String(prog.file!.id)));
     const ids = r === null ? [null] : sentIds(r, [prog.random_id]);
     delete prog.upload;
     await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify(ids), progress: JSON.stringify(prog), lease_until: 0, error: null }, nowMs(run));
@@ -309,7 +310,11 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
           if (r === 'too_big') prog.excluded = 'too_big';
           else {
             if (left(run) < 2 + FINISH_UNITS) return void (await db.save(leader.id, { lease_until: 0 }, nowMs(run)));
-            const m = await call(run.app, run.s, 'messages.uploadMedia', { peer: eitaaPeer(run.cfg.eitaa!), media: uploadedMedia(p, r) });
+            // on the parts' upload host (see uploadEndpoint); a failure means a fresh upload next time, never the same file id
+            const m = await call(run.app, run.s, 'messages.uploadMedia', { peer: eitaaPeer(run.cfg.eitaa!), media: uploadedMedia(p, r) }, uploadEndpoint(String(r.id))).catch((err) => {
+              delete prog.upload;
+              throw err;
+            });
             const media = storedMedia(m);
             if (!media) throw new EitaaError('uploadMedia: unexpected reply ' + m?._);
             prog.media = media;
@@ -433,6 +438,12 @@ async function failed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload
   if (err instanceof BudgetExceededError) throw err;
   const reason = errText(err);
   const now = nowMs(run);
+  // an upload whose send failed is never used again: its parts live on one gateway instance and are gone after a
+  // failed send (MEDIA_EMPTY on every retry) — the next attempt uploads under a new file id (the random_id stays)
+  if (prog.file) {
+    delete prog.upload;
+    delete prog.file;
+  }
   const flood = /FLOOD_WAIT_(\d+)/.exec(reason);
   if (flood) {
     const until = now + Math.max(Number(flood[1]), 5) * 1000;

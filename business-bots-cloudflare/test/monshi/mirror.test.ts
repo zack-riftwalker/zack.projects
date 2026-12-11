@@ -298,7 +298,8 @@ describe('mirror: publishing on Eitaa', () => {
     const hosts = new Set(e.calls.slice(0, 3).map((c) => c.url));
     expect(hosts.size).toBe(1);
     expect(UPLOAD_ENDPOINTS).toContain([...hosts][0]);
-    expect(e.calls[3].url).toBe('https://hasan.eitaa.ir/eitaa/');
+    // …and the send goes to that same host: Eitaa keeps the parts on the gateway instance that received them
+    expect(e.calls[3].url).toBe([...hosts][0]);
     const send = decodeCall(e.calls[3]);
     expect(send.media).toMatchObject({ _: 'inputMediaUploadedPhoto', file: { _: 'inputFile', parts: 3, id: parts[0].file_id, md5_checksum: '' } });
     expect(send.message).toBe('عکس');
@@ -851,5 +852,79 @@ describe('mirror: failed posts can be sent again', () => {
     await t.send('monshi', textUpdate(OWNER, '/mirror_post 51'));
     expect(ownerTexts(t).at(-1)).toContain('شاید');
     expect(rows(t).map((x) => x.status)).toEqual(['failed', 'failed']);
+  });
+});
+
+describe('mirror: uploads and the gateway instance', () => {
+  it('after a failed send the next attempt uploads again under a new file id (same random_id), all on one upload host', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ caption: 'c', photo: [{ file_id: 'P', file_unique_id: 'p' }] }));
+    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY' }, sentReply(e, 9));
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1 });
+    expect(JSON.parse(rows(t)[0].progress).file).toBeUndefined();
+    await work(t, Date.now() + 60_000);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'upload.saveFilePart', 'messages.sendMedia']);
+    const [p1, s1, p2, s2] = e.calls.map(decodeCall);
+    expect(p2.file_id).not.toBe(p1.file_id);
+    expect(s2.media.file.id).toBe(p2.file_id);
+    expect(s2.random_id).toBe(s1.random_id);
+    expect(e.calls[3].url).toBe(e.calls[2].url);
+    expect(UPLOAD_ENDPOINTS).toContain(e.calls[3].url);
+    expect(rows(t)[0].status).toBe('sent');
+  });
+
+  it('an album item\'s uploadMedia goes to the upload host holding its parts', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ message_id: 901, media_group_id: 'GG', caption: 'x', photo: [{ file_id: 'A', file_unique_id: 'a' }] }));
+    await t.send('monshi', post({ message_id: 902, media_group_id: 'GG', photo: [{ file_id: 'B', file_unique_id: 'b' }] }));
+    const media = (id: string) => ({ _: 'messageMediaPhoto', flags: 1, photo: { _: 'photo', flags: 0, id, access_hash: '9', file_reference: [1], date: 1, sizes: [], dc_id: 1 } });
+    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('messages.uploadMedia', media('1'), media('2'));
+    e.respond('messages.sendMultiMedia', sentReply(e, 1));
+    await work(t, Date.now() + ALBUM_WAIT_MS + 1000);
+    const c = e.calls;
+    expect(c.map((x) => x.method).slice(0, 4)).toEqual(['upload.saveFilePart', 'messages.uploadMedia', 'upload.saveFilePart', 'messages.uploadMedia']);
+    expect(c[1].url).toBe(c[0].url);
+    expect(c[3].url).toBe(c[2].url);
+  });
+});
+
+describe('/mirror_debug', () => {
+  it('stops at the first way that works, deletes the test message and reports each answer', async () => {
+    const { t, e } = await setup();
+    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY' }, sentReply(e, 77));
+    e.respond('messages.deleteMessages', { _: 'messages.affectedMessages', pts: 1, pts_count: 1 });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug'));
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'upload.saveFilePart', 'messages.sendMedia', 'messages.deleteMessages']);
+    const [a1, a2, b1] = e.calls.map(decodeCall);
+    expect(a1).toMatchObject({ flags: 3, peer: { _: 'peerUser' }, file_part: 0 });
+    expect(a2.peer).toMatchObject({ _: 'inputPeerSelf' });
+    expect(b1.flags).toBe(0);
+    expect(e.calls[1].url).toBe(e.calls[0].url); // «same upload host»
+    expect(UPLOAD_ENDPOINTS).toContain(e.calls[0].url);
+    expect(decodeCall(e.calls[4]).id).toEqual([77]);
+    const report = ownerTexts(t).at(-1)!;
+    expect(report).toContain('❌ A:');
+    expect(report).toContain('MEDIA_EMPTY');
+    expect(report).toContain('✅ B:');
+    expect(report).toContain('پاک شد');
+    expect(report).not.toContain('C:');
+  });
+
+  it('when nothing works every way is reported, within the call budget', async () => {
+    const { t, e } = await setup();
+    const fail = { _: 'rpc_error', error_code: 500, error_message: 'INTERNAL_SERVER_ERROR10 part key: 0' };
+    e.respond('upload.saveFilePart', ...Array.from({ length: 6 }, () => OK));
+    e.respond('messages.sendMedia', ...Array.from({ length: 6 }, () => fail));
+    e.respond('messages.uploadMedia', fail);
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug'));
+    const report = ownerTexts(t).at(-1)!;
+    for (const v of ['A:', 'B:', 'C:', 'D:', 'E:', 'F:']) expect(report).toContain('❌ ' + v);
+    expect(report).toContain('uploadMedia ✗');
+    expect(report).toContain('هیچ روشی');
+    expect(e.calls.filter((c) => c.url === 'https://hasan.eitaa.ir/eitaa/').map((c) => c.method)).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'messages.sendMedia']);
   });
 });
