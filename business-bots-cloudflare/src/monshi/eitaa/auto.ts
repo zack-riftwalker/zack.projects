@@ -43,9 +43,52 @@ interface Planned { key: string; label: string; built: Built; cooldownHours?: nu
 const plain = (text: string): Built => ({ text, entities: [] as MessageEntity[] });
 const cleanName = (n: string) => n.replace(/^[‏‎]+/, '');
 
+/** The reply a recognised keyword calls for (menu, prices, product details, «خرید»); null = not a keyword. */
+async function keywordReply(app: MonshiApp, state: AutoState, text: string): Promise<Planned | null> {
+  const m = matchMessage(text, state.products);
+  if (m?.kind === 'menu') return { key: 'eitaa_menu', label: 'منو', built: buildMenu(state.greeting, state.products) };
+  if (m?.kind === 'prices') return { key: 'eitaa_prices', label: 'قیمت‌ها', built: buildPrices(state.products) };
+  if (m?.kind === 'product') return { key: 'eitaa_p_' + m.product.id, label: cleanName(m.product.name), built: buildProductReply(m.product, menuNumberOf(state.products, m.product)) };
+  if (m?.kind === 'buy') {
+    const name = cleanName(m.product.name);
+    const card = m.product.is_available === 0 ? undefined : await app.apps.store?.db.getStoreSettings();
+    return {
+      key: 'eitaa_buy_' + m.product.id, label: name,
+      built: m.product.is_available === 0
+        ? plain('⛔️ «' + name + '» فعلاً ناموجود است؛ به‌زودی پیام می‌دهم.')
+        : card ? buildPayment(m.product, card)
+        : plain('✅ درخواست خرید «' + name + '» ثبت شد؛ به‌زودی پیام می‌دهم.'),
+    };
+  }
+  return null;
+}
+
+/**
+ * Stores the reply BEFORE the send (under a placeholder id): if this poll dies right after sending (a deploy) or another
+ * poll sees the echo first, the echo matches this text and is not taken for the owner typing (which pauses the chat).
+ * Then sends it and sets the real id. Throws when the send fails (the stored row is removed first).
+ */
+async function sendStored(app: MonshiApp, chatId: number, built: Built): Promise<void> {
+  const rowId = await app.db.saveMessage(chatId, -Date.now() - Math.floor(Math.random() * 1000), 'out', 'text', built.text, EITAA_BCID).catch((err: any) => {
+    console.warn('Could not store the Eitaa auto-reply', err?.message ?? err);
+    return 0;
+  });
+  let id: number;
+  try {
+    id = await sendEitaaText(app, chatId, built.text, built.entities);
+  } catch (err) {
+    if (rowId) await app.db.deleteMessageRow(rowId).catch(() => {});
+    throw err;
+  }
+  // the real id; fails harmlessly when the echo was already stored under it
+  if (rowId && id > 0) await app.db.setMessageId(rowId, id).catch(() => {});
+}
+
 /**
  * Sends whatever the customer's message calls for. Returns the reason line for the owner's notification, or null when
  * the usual «پیام جدید» applies. Never throws: a failure is logged and the notification still goes out.
+ * A chat paused because the owner stepped in still gets keyword replies (the customer asked on purpose), but nothing
+ * else: no 24 h menu.
  */
 export async function autoReply(
   app: MonshiApp, state: AutoState | null,
@@ -54,28 +97,15 @@ export async function autoReply(
   let reason: string | null = null;
   try {
     if (!state || msg.type !== 'text' || !msg.text) return null;
-    if (rules.isChatPaused(msg.customer, app.apps.now()) || rules.isSensitive(msg.text, msg.type)) return null;
+    if (rules.isSensitive(msg.text, msg.type)) return null;
+    const paused = rules.isChatPaused(msg.customer, app.apps.now());
 
-    const m = matchMessage(msg.text, state.products);
     const plan: Planned[] = [];
-    const menu = (): Planned => ({ key: 'eitaa_menu', label: 'منو', built: buildMenu(state.greeting, state.products) });
     // every chat gets the menu with its first message, then again only after 24 h of quiet (owner's request)
-    plan.push({ ...menu(), key: 'eitaa_menu_auto', cooldownHours: 24 });
-    if (m?.kind === 'menu') plan.push(menu());
-    else if (m?.kind === 'prices') plan.push({ key: 'eitaa_prices', label: 'قیمت‌ها', built: buildPrices(state.products) });
-    else if (m?.kind === 'product') plan.push({ key: 'eitaa_p_' + m.product.id, label: cleanName(m.product.name), built: buildProductReply(m.product, menuNumberOf(state.products, m.product)) });
-    else if (m?.kind === 'buy') {
-      const name = cleanName(m.product.name);
-      reason = '🛒 خرید از ایتا: ' + name;
-      const card = m.product.is_available === 0 ? undefined : await app.apps.store?.db.getStoreSettings();
-      plan.push({
-        key: 'eitaa_buy_' + m.product.id, label: name,
-        built: m.product.is_available === 0
-          ? plain('⛔️ «' + name + '» فعلاً ناموجود است؛ به‌زودی پیام می‌دهم.')
-          : card ? buildPayment(m.product, card)
-          : plain('✅ درخواست خرید «' + name + '» ثبت شد؛ به‌زودی پیام می‌دهم.'),
-      });
-    }
+    if (!paused) plan.push({ key: 'eitaa_menu_auto', label: 'منو', built: buildMenu(state.greeting, state.products), cooldownHours: 24 });
+    const kw = await keywordReply(app, state, msg.text);
+    if (kw) plan.push(kw);
+    if (kw?.key.startsWith('eitaa_buy_')) reason = '🛒 خرید از ایتا: ' + kw.label;
     if (!plan.length) return reason;
     // a keyword typed on purpose is answered again after a few minutes (not the 1 h FAQ cooldown); the hourly cap still holds
     for (const item of plan) item.cooldownHours ??= ASKED_AGAIN_HOURS;
@@ -89,29 +119,46 @@ export async function autoReply(
       if (item.key === 'eitaa_menu' && sent.includes('منو')) continue; // the 24 h menu just went out
       const claim = await rules.claimAutoReply(app, msg.chatId, item.key, item.cooldownHours);
       if (!claim) continue; // the same reply went out within the cooldown
-      // stored BEFORE the send (under a placeholder id): if this poll dies right after sending (a deploy) or another
-      // poll sees the echo first, the echo matches this text and is not taken for the owner typing (which pauses the chat)
-      const rowId = await app.db.saveMessage(msg.chatId, -Date.now() - Math.floor(Math.random() * 1000), 'out', 'text', item.built.text, EITAA_BCID).catch((err: any) => {
-        console.warn('Could not store the Eitaa auto-reply', err?.message ?? err);
-        return 0;
-      });
-      let id: number;
       try {
-        id = await sendEitaaText(app, msg.chatId, item.built.text, item.built.entities);
+        await sendStored(app, msg.chatId, item.built);
       } catch (err: any) {
         console.error('❌ [Eitaa] auto-reply ' + item.key + ' failed:', err?.message ?? err);
-        if (rowId) await app.db.deleteMessageRow(rowId).catch(() => {});
         await claim.release();
         break;
       }
       room--;
       sent.push(item.label);
-      // the real id; fails harmlessly when the echo was already stored under it
-      if (rowId && id > 0) await app.db.setMessageId(rowId, id).catch(() => {});
     }
     return reason ?? (sent.length ? '🤖 جواب خودکار رفت: ' + sent.join('، ') : null);
   } catch (err: any) {
     console.error('❌ [Eitaa] auto-reply failed:', err?.message ?? err);
     return reason;
+  }
+}
+
+/**
+ * The owner typed a keyword («2», «منو», «قیمت», «خرید 2» …) in a customer's chat in the Eitaa app: the bot answers it
+ * there, as if the customer had asked. An explicit command, so no cooldown and no hourly cap; the caller runs this once
+ * per owner message (its row in `messages` is the dedupe). The reply is logged in reply_log like a customer-triggered
+ * one, so a receipt photo after an owner «خرید 2» is still recognised.
+ * true = it was a keyword (handled, even if the send failed); false = an ordinary owner message.
+ */
+export async function ownerCommand(app: MonshiApp, state: AutoState | null, chatId: number, text: string | null): Promise<boolean> {
+  if (!state || !text) return false;
+  try {
+    const kw = await keywordReply(app, state, text);
+    if (!kw) return false;
+    try {
+      await sendStored(app, chatId, kw.built);
+    } catch (err: any) {
+      console.error('❌ [Eitaa] owner keyword ' + kw.key + ' failed:', err?.message ?? err);
+      return true;
+    }
+    // far-future cutoff: always (re)records sent_at, never blocks
+    await app.db.claimAutoReply(chatId, kw.key, '9999-12-31T00:00:00.000Z').catch(() => false);
+    return true;
+  } catch (err: any) {
+    console.error('❌ [Eitaa] owner keyword failed:', err?.message ?? err);
+    return false;
   }
 }

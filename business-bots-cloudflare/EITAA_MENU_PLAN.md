@@ -247,6 +247,19 @@ Drop every other type (spoiler, custom_emoji, …). Offsets are UTF-16 on both s
   - the store being null → feature off, no throw
   - a failed send → the notification still goes out
 
+### 2.4 Keywords and the manual pause (round 8)
+
+Why: a customer got the menu, the owner replied by hand in the Eitaa app (4 h manual pause), and the customer's «2» four minutes later went unanswered. This replaces "a paused chat → silent" and "the next keyword gets no reply" above.
+
+- **Keywords bypass the manual pause** (`autoReply` in `auto.ts`). A message `matchMessage` recognises is answered even while `automation_paused_until` is in the future. The pause still blocks everything else: the 24 h `eitaa_menu_auto` and any non-keyword message. Unchanged: the switch and global automation (off = no reply), `rules.isSensitive`, the per-item cooldown (3 min) and the hourly cap (10).
+- **Owner keyword commands** (`ownerCommand` in `auto.ts`, called from the `pFlags.out` branch of `handleMessage`). When the owner types exactly a keyword in a customer's private chat («2», «منو», «قیمت», «خرید 2», …), the bot sends the matching reply into that chat. The reply is stored before the send and gets its real id after (same `sendStored` path as auto-replies), so its echo is recognised. Its `reply_log` key is recorded after a successful send, so a receipt photo after an owner «خرید 2» is recognised.
+  - No cooldown and no hourly cap. The dedupe is the owner message's own row: `saveMessage(…, 'owner')` returns 0 when the message has been seen before.
+  - The owner's message stays in the chat as is.
+  - **Pause:** a keyword-only owner message does **not** pause the chat. It's a bot command, not a conversation, and keywords bypass the pause anyway. It still marks pending messages as answered by a human. Any other owner message pauses as before.
+  - Needs the same `AutoState` as auto-replies (switch on, global automation on, store set up). If it's off, a keyword is an ordinary owner message and pauses the chat.
+  - The echo check runs first, so the bot's own replies (and Telegram bridge replies) never count as commands. Known limitation: the owner repeating the same text in the same chat within 10 minutes is taken for an echo (existing `hasRecentOutText` rule).
+  - Budget: the owner path plus one command reply is about 13 units, within the existing per-message budget (`AUTO_REPLY_UNITS` unchanged). The poll loads the store when there is a customer message or a short (≤ 3-word) owner message.
+
 ## 3. Owner controls (milestone E3)
 
 In the Monshi settings hub (`src/monshi/handlers/admin.ts`, next to `greetingView`), add a view `'📗 منوی ایتا'` (`st_eitaa_menu`):

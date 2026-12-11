@@ -7,9 +7,9 @@ import { notifyAdmin } from '../handlers/business';
 import { notifyAll } from '../handlers/common';
 import * as rules from '../services/rules';
 import { InputFile } from 'grammy';
-import { autoReply, loadAutoState, receiptProduct, type AutoState } from './auto';
+import { autoReply, loadAutoState, ownerCommand, receiptProduct, type AutoState } from './auto';
 import { formatPrice } from '../../lib/time';
-import { toEitaaEntities } from './menu';
+import { normalizeKeyword, toEitaaEntities } from './menu';
 import type { MessageEntity } from 'grammy/types';
 import { utcIsoNow } from '../../lib/time';
 import { call, EITAA_BCID, eitaaChatId, eitaaUserId, EitaaError, messageType, randomLong } from './client';
@@ -30,6 +30,8 @@ function perMessageBudget(app: MonshiApp, topics: boolean, auto: boolean): numbe
  * when the Eitaa token refreshes mid-send. The one product read per poll is taken before the loop.
  */
 const AUTO_REPLY_UNITS = 18; // + 2: each reply is stored before the send and gets its real id after; + 2: one send retry each
+// An owner keyword typed in the Eitaa app (ownerCommand) is cheaper: card read 1 + one reply (save, access hash, send,
+// retry, token refresh 3, real id, reply_log) = 10 on top of the owner path's own 3, so it fits the same per-message budget.
 
 // subrequests left for the jobs that run after this poll in the same cron tick
 export const CRON_RESERVE = 15;
@@ -84,8 +86,9 @@ export async function pollEitaa(app: MonshiApp, reserve = CRON_RESERVE): Promise
     // message ids only grow, so lastId marks what's done: a big backlog advances a few messages per minute
     // without re-reading the handled ones, and the cursor moves once all of them are through
     const todo = (diff.new_messages ?? []).filter((m: any) => m.id > (s.lastId ?? 0)).sort((a: any, b: any) => a.id - b.id);
-    // one store read per poll, and only when there is something to answer; null = the feature is off
-    const auto = autoOn && todo.some((m: any) => m._ === 'message' && !m.pFlags?.out) ? await loadAutoState(app).catch((err) => {
+    // one store read per poll, and only when there is something to answer (a customer message, or a short owner message
+    // that may be a keyword command); null = the feature is off
+    const auto = autoOn && todo.some((m: any) => m._ === 'message' && (!m.pFlags?.out || mayBeKeyword(m.message))) ? await loadAutoState(app).catch((err) => {
       // a store (D1) error must not stop customer messages from reaching the owner: carry on with auto-replies off
       console.error('❌ [Eitaa] auto-reply state failed:', err instanceof Error ? err.message : err);
       return null;
@@ -117,6 +120,9 @@ export async function resetCursor(app: MonshiApp, s: EitaaSession): Promise<void
   await updateSession(app, s, { pts: st.pts, date: st.date, qts: st.qts });
 }
 
+/** cheap pre-check before loading the store: matchMessage only accepts up to 3 words */
+const mayBeKeyword = (text: unknown): boolean => typeof text === 'string' && !!text.trim() && normalizeKeyword(text).split(' ').length <= 3;
+
 /** false = a customer message that reached no staff account (its row is removed so the next poll retries it). */
 async function handleMessage(app: MonshiApp, s: EitaaSession, m: any, users: Map<string, any>, auto: AutoState | null): Promise<boolean> {
   const meId = s.me.id;
@@ -141,6 +147,10 @@ async function handleMessage(app: MonshiApp, s: EitaaSession, m: any, users: Map
       const since = utcIsoNow(new Date(app.apps.now().getTime() - 10 * 60 * 1000));
       if (text && (await app.db.hasRecentOutText(chatId, text, since, ownRow))) {
         await app.db.deleteMessageRow(ownRow);
+      } else if (type === 'text' && (await ownerCommand(app, auto, chatId, text))) {
+        // a keyword command: the bot answered it in this chat. Not a conversation, so the chat is not paused
+        // (keywords bypass the pause anyway); the owner did act, so pending messages count as answered.
+        await app.db.markChatAnsweredByHuman(chatId);
       } else {
         await app.db.markChatAnsweredByHuman(chatId);
         await rules.pauseChat(app, chatId);

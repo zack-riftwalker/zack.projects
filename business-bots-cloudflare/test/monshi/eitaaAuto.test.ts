@@ -6,6 +6,7 @@ import { decodeCall, difference, fakeEitaa as eitaaFake, eMsg, eUser, peerUser, 
 
 import { CRON_RESERVE, pollEitaa } from '../../src/monshi/eitaa/poll';
 import { MAX_AUTO_REPLIES_PER_HOUR } from '../../src/monshi/eitaa/auto';
+import { DEFAULT_GREETING } from '../../src/monshi/eitaa/menu';
 
 const NOTIFY = 6001;
 const CUSTOMER = 555;
@@ -74,15 +75,40 @@ describe('Eitaa auto-reply: switches', () => {
     expect(sends(e)).toHaveLength(0);
     expect(notifs(t)).toHaveLength(1);
   });
-  it('a paused chat → silent', async () => {
+  it('a paused chat → no menu and no reply to a non-keyword; a keyword is still answered', async () => {
     const { t, e } = await setup();
     incoming(e, [[1, 'سلام']]);
     ack(e, 50);
     await t.cron();
     q(t.monshiDb, "UPDATE customers SET automation_paused_until = '2999-01-01T00:00:00.000000+00:00' WHERE chat_id = ?", -CUSTOMER);
-    incoming(e, [[2, 'قیمت']]);
+    q(t.monshiDb, "DELETE FROM reply_log WHERE reply_key = 'eitaa_menu_auto'"); // the 24 h menu would be due again
+    incoming(e, [[2, 'سلام دوباره']]);
     await t.cron();
     expect(sends(e)).toHaveLength(1); // only the first message's menu
+    incoming(e, [[3, 'قیمت']]);
+    ack(e, 51);
+    await t.cron();
+    const out = sends(e);
+    expect(out).toHaveLength(2); // the price list, still no 24 h menu
+    expect(out[1].message).not.toContain(DEFAULT_GREETING);
+    expect(q(t.monshiDb, "SELECT 1 FROM reply_log WHERE reply_key = 'eitaa_menu_auto'")).toHaveLength(0);
+  });
+  it('a paused chat with global automation off or the switch off → silent even for a keyword', async () => {
+    for (const off of ["UPDATE settings SET value = '0' WHERE key = 'automation_enabled'", "UPDATE settings SET value = '0' WHERE key = 'eitaa_auto_enabled'"]) {
+      const { t, e } = await setup();
+      q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at, automation_paused_until) VALUES (?, '2026-01-01', '2026-01-01', '2999-01-01T00:00:00.000000+00:00')", -CUSTOMER);
+      q(t.monshiDb, off);
+      incoming(e, [[1, '2']]);
+      await t.cron();
+      expect(sends(e)).toHaveLength(0);
+    }
+  });
+  it('a paused chat: a sensitive message gets nothing', async () => {
+    const { t, e } = await setup();
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at, automation_paused_until) VALUES (?, '2026-01-01', '2026-01-01', '2999-01-01T00:00:00.000000+00:00')", -CUSTOMER);
+    incoming(e, [[1, 'رسید']]);
+    await t.cron();
+    expect(sends(e)).toHaveLength(0);
   });
 });
 
@@ -319,7 +345,7 @@ describe('Eitaa auto-reply: limits', () => {
 });
 
 describe('Eitaa auto-reply: the owner steps in', () => {
-  it('the owner typing in Eitaa pauses the chat; the next keyword gets no reply', async () => {
+  it('the owner typing in Eitaa pauses the chat; the next keyword («2») is still answered, a non-keyword is not', async () => {
     const { t, e } = await setup();
     q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER); menuSentRecently(t);
     incoming(e, [[1, 'سلام']]);
@@ -327,9 +353,36 @@ describe('Eitaa auto-reply: the owner steps in', () => {
     e.respond('updates.getDifference', difference(++pts, [eMsg(2, peerUser(CUSTOMER), 'سلام، در خدمتم', true)]));
     await t.cron();
     expect(ownerPaused(t)).toBeTruthy();
-    incoming(e, [[3, 'جمینای']]);
+    incoming(e, [[3, 'باشه ممنون از شما']]);
     await t.cron();
     expect(sends(e)).toHaveLength(0);
+    for (const [id, two] of [[4, '2'], [5, '۲'], [6, '2️⃣']] as const) {
+      q(t.monshiDb, "DELETE FROM reply_log WHERE reply_key = 'eitaa_p_2'"); // past the repeat window
+      incoming(e, [[id, two]]);
+      ack(e, 50 + id);
+      await t.cron();
+    }
+    const out = sends(e);
+    expect(out).toHaveLength(3);
+    for (const s of out) expect(s.message).toContain('📦 GPT Plus');
+    expect(notifs(t).at(-1)).toContain('🤖 جواب خودکار رفت: GPT Plus');
+    expect(ownerPaused(t)).toBeTruthy(); // the pause itself stays
+  });
+
+  it('during the pause the per-item cooldown and the hourly cap still hold', async () => {
+    const { t, e } = await setup();
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at, automation_paused_until) VALUES (?, '2026-01-01', '2026-01-01', '2999-01-01T00:00:00.000000+00:00')", -CUSTOMER);
+    incoming(e, [[1, 'جمینای'], [2, 'جمینای']], 3);
+    ack(e, 50);
+    await run(t, 3);
+    expect(sends(e)).toHaveLength(1); // cooldown
+    for (let i = 3; i <= MAX_AUTO_REPLIES_PER_HOUR + 3; i++) {
+      q(t.monshiDb, "UPDATE reply_log SET sent_at = ? WHERE reply_key = 'eitaa_p_1'", new Date(Date.now() - 10 * 60_000).toISOString());
+      incoming(e, [[i, 'جمینای']]);
+      ack(e, 60 + i);
+      await t.cron();
+    }
+    expect(sends(e)).toHaveLength(MAX_AUTO_REPLIES_PER_HOUR);
   });
 
   it('our own echo with the known id does not pause', async () => {
@@ -478,5 +531,123 @@ describe('Eitaa auto-reply: budget and failures', () => {
     expect(notifs(t)[0]).toContain('پیام جدید');
     expect(q(t.monshiDb, "SELECT 1 FROM reply_log WHERE reply_key LIKE 'eitaa_%' AND reply_key != 'eitaa_menu_auto'")).toHaveLength(0);
     expect(q(t.monshiDb, "SELECT 1 FROM messages WHERE direction = 'out'")).toHaveLength(0);
+  });
+});
+
+describe('Eitaa: the owner types a keyword in a customer chat', () => {
+  const ownerSays = (e: E, id: number, text: string, times = 1) => {
+    const d = difference(++pts, [eMsg(id, peerUser(CUSTOMER), text, true)], [eUser(CUSTOMER, 'علی', 'ali_e')]);
+    e.respond('updates.getDifference', ...Array.from({ length: times }, () => d));
+  };
+  const known = (t: TestEnv) => {
+    q(t.monshiDb, "INSERT INTO customers (chat_id, first_seen_at, last_message_at) VALUES (?, '2026-01-01', '2026-01-01')", -CUSTOMER);
+  };
+
+  it('«2» → product 2 goes to that chat once, stored as out with the real id; no pause; owner message kept', async () => {
+    const { t, e } = await setup();
+    known(t);
+    ownerSays(e, 40, '2');
+    ack(e, 41);
+    await t.cron();
+    const out = sends(e);
+    expect(out).toHaveLength(1);
+    expect(out[0].peer).toMatchObject({ _: 'inputPeerUser', user_id: String(CUSTOMER) });
+    expect(out[0].message).toContain('📦 GPT Plus');
+    expect(q(t.monshiDb, "SELECT telegram_message_id AS mid FROM messages WHERE direction = 'out'")).toEqual([{ mid: 41 }]);
+    expect(q(t.monshiDb, "SELECT text FROM messages WHERE direction = 'owner'")).toEqual([{ text: '2' }]);
+    expect(e.methods()).not.toContain('messages.deleteMessages');
+    expect(ownerPaused(t)).toBeNull();
+    expect(notifs(t)).toHaveLength(0);
+  });
+
+  it('«منو», «قیمت» and «خرید 2» (with the card) → menu, price list, payment; the receipt after it is recognised', async () => {
+    const { t, e } = await setup();
+    known(t);
+    q(t.storeDb, "INSERT OR REPLACE INTO store_settings (id, card_number, card_holder_name) VALUES (1, '6037000000000000', 'تست')");
+    ownerSays(e, 40, 'منو'); ack(e, 41); await t.cron();
+    ownerSays(e, 42, 'قیمت'); ack(e, 43); await t.cron();
+    ownerSays(e, 44, 'خرید 2'); ack(e, 45); await t.cron();
+    const out = sends(e).map((s) => s.message);
+    expect(out).toHaveLength(3);
+    expect(out[0]).toContain(DEFAULT_GREETING);
+    expect(out[1]).toContain('🛍 محصولات امروز');
+    expect(out[1]).not.toContain(DEFAULT_GREETING);
+    expect(out[2]).toContain('6037000000000000');
+    expect(q(t.monshiDb, "SELECT 1 FROM reply_log WHERE reply_key = 'eitaa_buy_2'")).toHaveLength(1);
+  });
+
+  it('no cooldown and no hourly cap for owner commands', async () => {
+    const { t, e } = await setup();
+    known(t);
+    // distinct texts: the same owner text twice within 10 minutes is taken for an echo (existing echo check)
+    const words = ['1', '۱', '1️⃣', '2', '۲', '2️⃣', 'منو', 'قیمت', 'شرایط 1', 'شرایط 2', 'قیمت 1', 'قیمت 2'];
+    expect(words.length).toBe(MAX_AUTO_REPLIES_PER_HOUR + 2);
+    for (const [i, w] of words.entries()) {
+      ownerSays(e, 100 + 2 * i, w);
+      ack(e, 101 + 2 * i);
+      await t.cron();
+    }
+    expect(sends(e)).toHaveLength(MAX_AUTO_REPLIES_PER_HOUR + 2);
+  });
+
+  it('the same owner message seen twice → answered once', async () => {
+    const { t, e } = await setup();
+    known(t);
+    ownerSays(e, 40, '2', 2);
+    ack(e, 41, 42);
+    await t.cron();
+    // a second poll that sees it again (the cursor did not move: e.g. the fast poller and the cron overlapped)
+    q(t.monshiDb, "UPDATE app_state SET value = json_set(value, '$.lastId', 0, '$.pts', 100) WHERE key = 'eitaa_session'");
+    await t.cron();
+    expect(e.methods().filter((m) => m === 'updates.getDifference')).toHaveLength(2);
+    expect(sends(e)).toHaveLength(1);
+  });
+
+  it('the echo of the bot reply to an owner keyword triggers nothing and does not pause (no loop)', async () => {
+    const { t, e } = await setup();
+    known(t);
+    ownerSays(e, 40, 'منو');
+    ack(e, 41);
+    await t.cron();
+    const text = sends(e)[0].message;
+    // known id, then the same text under an id we never learned
+    e.respond('updates.getDifference', difference(++pts, [eMsg(41, peerUser(CUSTOMER), text, true), eMsg(99, peerUser(CUSTOMER), text, true)]));
+    await t.cron();
+    expect(sends(e)).toHaveLength(1);
+    expect(ownerPaused(t)).toBeNull();
+    expect(q(t.monshiDb, "SELECT text FROM messages WHERE direction = 'owner'")).toEqual([{ text: 'منو' }]);
+  });
+
+  it('a normal owner message still pauses and sends nothing; feature off → a keyword is just an owner message', async () => {
+    const { t, e } = await setup();
+    known(t);
+    ownerSays(e, 40, 'سلام، در خدمتم');
+    await t.cron();
+    expect(sends(e)).toHaveLength(0);
+    expect(ownerPaused(t)).toBeTruthy();
+
+    const off = await setup({ auto: false });
+    known(off.t);
+    ownerSays(off.e, 40, '2');
+    await off.t.cron();
+    expect(sends(off.e)).toHaveLength(0);
+    expect(one(off.t.monshiDb, 'SELECT automation_paused_until AS p FROM customers WHERE chat_id = ?', -CUSTOMER)?.p).toBeTruthy();
+  });
+
+  it('a backlog of owner keywords plus customer messages keeps the cron reserve', async () => {
+    const { t, e } = await setup();
+    known(t);
+    const msgs = [eMsg(1, peerUser(CUSTOMER), '1', true), eMsg(2, peerUser(CUSTOMER), 'قیمت'), eMsg(3, peerUser(CUSTOMER), 'خرید 2', true),
+      eMsg(4, peerUser(CUSTOMER), 'منو', true), eMsg(5, peerUser(CUSTOMER), 'جمینای'), eMsg(6, peerUser(CUSTOMER), '2', true)];
+    const d = difference(++pts, msgs, [eUser(CUSTOMER, 'علی', 'ali_e')]);
+    e.respond('updates.getDifference', d, d, d, d, d, d);
+    ack(e, ...Array.from({ length: 12 }, (_, i) => 50 + i));
+    const n = budgets.length;
+    expect(await pollLeft(t)).toBeGreaterThanOrEqual(CRON_RESERVE);
+    expect(Math.max(...budgets.slice(n).map((b) => b.used))).toBeLessThanOrEqual(50 - 15 + 12);
+    await run(t, 5);
+    expect(notifs(t)).toHaveLength(2); // the customer messages, each once
+    const out = sends(e).map((s) => s.message);
+    expect(out.filter((m) => m.includes('📦 GPT Plus'))).toHaveLength(1); // the owner «2»
   });
 });
