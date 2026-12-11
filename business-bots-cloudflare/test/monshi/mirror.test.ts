@@ -9,6 +9,7 @@ import {
   applyUsernameMap, extractPost, inputFile, mapUrl, mirrorEntities, partCount, PART_SIZE, postLink, sentIds, uploadedMedia, cleanUsername,
 } from '../../src/monshi/mirror/transform';
 import { EitaaPoller } from '../../src/monshi/eitaa/poller';
+import { parsePostRef, parsePreviewPage } from '../../src/monshi/mirror/backfill';
 
 const NOTIFY = 6001;
 const CH = { id: -1001234567890, type: 'channel', title: 'کانال من', username: 'mychan' };
@@ -23,10 +24,14 @@ const edited = (msg: any) => ({ update_id: uid++, edited_channel_post: { date: 1
 type E = ReturnType<typeof fakeEitaa>;
 
 /** Telegram file downloads (by path) + the Eitaa fake. */
-function network(e: E, sizes: Record<string, number> = {}) {
+function network(e: E, sizes: Record<string, number> = {}, pages: Record<string, string> = {}) {
   const downloads: string[] = [];
   const f = (async (input: any, init?: any) => {
     const url = String(input);
+    if (url.startsWith('https://t.me/s/')) {
+      const html = pages[url.slice('https://t.me/s/'.length)];
+      return html === undefined ? new Response('no', { status: 404 }) : new Response(html);
+    }
     if (url.includes('api.telegram.org/file/')) {
       downloads.push(url);
       const path = url.split('/').slice(6).join('/');
@@ -46,9 +51,9 @@ const sentReply = (e: E, base = 500) => () => {
 };
 const OK = { _: 'boolTrue' };
 
-async function setup(opts: { sizes?: Record<string, number>; configured?: boolean } = {}) {
+async function setup(opts: { sizes?: Record<string, number>; configured?: boolean; pages?: Record<string, string>; channel?: any } = {}) {
   const e = fakeEitaa();
-  const net = network(e, opts.sizes);
+  const net = network(e, opts.sizes, opts.pages);
   const t = makeTestEnv({ store: false, notify: String(NOTIFY), fetch: net.fetch });
   e.respond('auth.sendCode', { _: 'auth.sentCode', flags: 0, type: { _: 'auth.sentCodeTypeApp', length: 5 }, phone_code_hash: 'h1' });
   e.respond('auth.signIn', { _: 'auth.authorization', flags: 0, token: 'TOKEN', user: eUser(69152770, 'پشتیبانی') });
@@ -56,7 +61,7 @@ async function setup(opts: { sizes?: Record<string, number>; configured?: boolea
   e.respond('updates.getState', state(100));
   await t.send('monshi', textUpdate(OWNER, '/eitaa_code 12345'));
   if (opts.configured !== false) {
-    setState(t, 'mirror_tg', JSON.stringify({ id: CH.id, title: CH.title, username: CH.username }));
+    setState(t, 'mirror_tg', JSON.stringify(opts.channel ?? { id: CH.id, title: CH.title, username: CH.username }));
     setState(t, 'mirror_eitaa', JSON.stringify(EITAA_CH));
   }
   t.tg.reset();
@@ -536,5 +541,119 @@ describe('mirror: runs in the fast poller', () => {
 
   it('keeps room for finishing a send', () => {
     expect(FINISH_UNITS).toBeGreaterThanOrEqual(4);
+  });
+});
+
+// ─── existing posts (/mirror_post, /mirror_last) ─────────────────────────────
+
+const PAGE = `<html><div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="mychan/40">old</div></div>
+<div class="tgme_widget_message" data-post="otherchan/99">foreign</div>
+<div class="tgme_widget_message" data-post="mychan/41"><div class="tgme_widget_message_grouped_wrap">
+<a class="tgme_widget_message_photo_wrap" href="https://t.me/mychan/41?single"></a><a href="https://t.me/mychan/42?single"></a><a href="https://t.me/mychan/43?single"></a>
+</div><div class="tgme_widget_message_text">آلبوم</div></div>
+<div class="tgme_widget_message" data-post="mychan/45">آخرین</div></html>`;
+
+describe('mirror: existing posts', () => {
+  it('parses post links of the configured channel only', () => {
+    const ch = { id: CH.id, username: 'mychan' };
+    expect(parsePostRef('123', ch)).toBe(123);
+    expect(parsePostRef('https://t.me/mychan/45', ch)).toBe(45);
+    expect(parsePostRef('t.me/MyChan/45?single', ch)).toBe(45);
+    expect(parsePostRef('https://t.me/s/mychan/46', ch)).toBe(46);
+    expect(parsePostRef('https://t.me/c/1234567890/7', ch)).toBe(7);
+    expect(parsePostRef('https://t.me/c/999/7', ch)).toBeNull();
+    expect(parsePostRef('https://t.me/otherchan/45', ch)).toBeNull();
+    expect(parsePostRef('hello', ch)).toBeNull();
+  });
+
+  it('reads the public preview page: posts oldest first, an album = all its ids, other channels ignored', () => {
+    expect(parsePreviewPage(PAGE, 'mychan')).toEqual([[40], [41, 42, 43], [45]]);
+    expect(parsePreviewPage('<html></html>', 'mychan')).toEqual([]);
+  });
+
+  it('/mirror_post: reads the post by a silent forward, deletes the copy, queues it under its own id — never twice', async () => {
+    const { t, e } = await setup();
+    t.tg.setChannelPost(CH.id, 45, { text: 'پست قدیمی', entities: [{ type: 'bold', offset: 0, length: 3 }], forward_origin: { type: 'channel', chat: CH, message_id: 45, date: 1 } });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post https://t.me/mychan/45'));
+    const fwd = t.tg.of('forwardMessage')[0].payload;
+    expect(fwd).toMatchObject({ chat_id: OWNER.id, from_chat_id: CH.id, message_id: 45, disable_notification: true });
+    const copy = t.tg.calls.find((c) => c.method === 'forwardMessage')!.result.message_id;
+    expect(t.tg.of('deleteMessages')[0].payload).toMatchObject({ chat_id: OWNER.id, message_ids: [copy] });
+    expect(rows(t)).toHaveLength(1);
+    expect(rows(t)[0]).toMatchObject({ kind: 'post', tg_chat_id: CH.id, tg_message_id: 45, status: 'pending' });
+    expect(JSON.parse(rows(t)[0].payload)).toMatchObject({ type: 'text', text: 'پست قدیمی', message_id: 45, chat: { id: CH.id } });
+    expect(ownerTexts(t).at(-1)).toContain('در صف');
+
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 45'));
+    expect(t.tg.of('forwardMessage')).toHaveLength(1);
+    expect(ownerTexts(t).at(-1)).toContain('قبلاً');
+    // the same post arriving live is the same job
+    await t.send('monshi', post({ message_id: 45, text: 'پست قدیمی' }));
+    expect(rows(t)).toHaveLength(1);
+
+    e.respond('messages.sendMessage', sentReply(e));
+    await work(t);
+    expect(decodeCall(e.calls[0]).message).toBe('پست قدیمی');
+  });
+
+  it('/mirror_post: a link of another channel or a missing post is refused', async () => {
+    const { t } = await setup();
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post https://t.me/otherchan/5'));
+    expect(ownerTexts(t).at(-1)).toContain('همین کانال');
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 999'));
+    expect(ownerTexts(t).at(-1)).toContain('خوانده نشد');
+    expect(rows(t)).toHaveLength(0);
+  });
+
+  it('/mirror_last 2: the last two posts from the public page (album kept together), queued and published in order', async () => {
+    const { t, e } = await setup({ pages: { mychan: PAGE } });
+    t.tg.setChannelPost(CH.id, 41, { caption: 'آلبوم', photo: [{ file_id: 'A', file_unique_id: 'a' }] });
+    t.tg.setChannelPost(CH.id, 42, { photo: [{ file_id: 'B', file_unique_id: 'b' }] });
+    t.tg.setChannelPost(CH.id, 43, { photo: [{ file_id: 'C', file_unique_id: 'c' }] });
+    t.tg.setChannelPost(CH.id, 45, { text: 'آخرین' });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_last 2'));
+    expect(t.tg.of('forwardMessage').map((c) => c.payload.message_id).sort()).toEqual([41, 42, 43, 45]);
+    expect(t.tg.of('deleteMessages')).toHaveLength(1);
+    expect(t.tg.of('deleteMessages')[0].payload.message_ids).toHaveLength(4);
+    const r = rows(t);
+    expect(r.map((x) => x.tg_message_id)).toEqual([41, 42, 43, 45]); // oldest first
+    expect(new Set(r.slice(0, 3).map((x) => x.media_group_id)).size).toBe(1);
+    expect(r[0].media_group_id).toBeTruthy();
+    expect(r[3].media_group_id).toBeNull();
+    expect(ownerTexts(t).at(-1)).toContain('4 پیام از 2 پست');
+
+    const media = (id: string) => ({ _: 'messageMediaPhoto', flags: 1, photo: { _: 'photo', flags: 0, id, access_hash: '9', file_reference: [1], date: 1, sizes: [], dc_id: 1 } });
+    e.respond('upload.saveFilePart', OK, OK, OK);
+    e.respond('messages.uploadMedia', media('1'), media('2'), media('3'));
+    e.respond('messages.sendMultiMedia', sentReply(e, 100));
+    e.respond('messages.sendMessage', sentReply(e, 200));
+    await work(t, Date.now() + ALBUM_WAIT_MS + 1000);
+    const sends = e.methods().filter((m) => m.startsWith('messages.send'));
+    expect(sends).toEqual(['messages.sendMultiMedia', 'messages.sendMessage']); // album (older) first
+    expect(rows(t).every((x) => x.status === 'sent')).toBe(true);
+
+    // run again: nothing new
+    await t.send('monshi', textUpdate(OWNER, '/mirror_last 2'));
+    expect(rows(t)).toHaveLength(4);
+    expect(ownerTexts(t).at(-1)).toContain('قبلاً');
+  });
+
+  it('/mirror_last on a private channel falls back to the newest stored post id', async () => {
+    const priv = { id: -1005555, title: 'خصوصی' };
+    const { t } = await setup({ channel: priv });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_last 1'));
+    expect(ownerTexts(t).at(-1)).toContain('/mirror_post');
+    t.monshiDb.sqlite.prepare("INSERT INTO mirror_posts (kind, tg_chat_id, tg_message_id, payload, status, created_at, updated_at) VALUES ('post', ?, 9, '{}', 'sent', 1, 1)").run(priv.id);
+    t.tg.setChannelPost(priv.id, 8, { text: 'هشت' });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_last 1'));
+    expect(rows(t).find((x) => x.tg_message_id === 8)).toBeTruthy();
+    expect(t.tg.of('forwardMessage').length).toBeLessThanOrEqual(20);
+  });
+
+  it('/mirror_last refuses a count outside 1–5', async () => {
+    const { t } = await setup({ pages: { mychan: PAGE } });
+    await t.send('monshi', textUpdate(OWNER, '/mirror_last 9'));
+    expect(ownerTexts(t).at(-1)).toContain('بین');
+    expect(t.tg.of('forwardMessage')).toHaveLength(0);
   });
 });

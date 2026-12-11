@@ -8,6 +8,7 @@ import { call } from '../eitaa/client';
 import { loadSession } from '../eitaa/session';
 import { eitaaInputChannel, K_EITAA, K_ENABLED, K_FLOOD, K_MAP, K_TG, loadMirrorConfig, type EitaaChannel, type TgChannel } from '../mirror/config';
 import { MirrorDb } from '../mirror/db';
+import { MAX_LAST, mirrorLast, mirrorOne, parsePostRef } from '../mirror/backfill';
 import { cleanUsername, extractPost, TYPE_FA, type MirrorPayload } from '../mirror/transform';
 import type { MonshiCtx } from '../types';
 import { adminGuard, commandArgs } from './common';
@@ -20,7 +21,9 @@ const SETUP =
   '   اگر شناسایی نشد: یک پست از کانال را برای همین ربات فوروارد کنید (بعد از زدن /mirror_setup).\n' +
   '۴) از این به بعد هر پست جدید کانال تلگرام حداکثر حدود ۱ دقیقه بعد در ایتا هم منتشر می‌شود.\n\n' +
   'تبدیل آیدی‌ها: /mirror_map @آیدی_تلگرام @آیدی_ایتا — فهرست: /mirror_map — حذف: /mirror_unmap @آیدی_تلگرام\n' +
-  'خاموش/روشن: /mirror_off  /mirror_on — وضعیت و حذف پست‌ها: /mirror';
+  'خاموش/روشن: /mirror_off  /mirror_on — وضعیت و حذف پست‌ها: /mirror\n' +
+  'پست‌های قبلی: /mirror_post <لینک پست> (یک پست) — /mirror_last 2 (چند پست آخر، حداکثر ' + MAX_LAST + ')\n\n' +
+  'مثال: کانال تلگرام @mai_academia و کانال ایتا @mai_academia → /mirror_eitaa @mai_academia';
 
 const now = (ctx: MonshiCtx): number => ctx.app.apps.now().getTime();
 
@@ -184,6 +187,31 @@ export async function cmdMirrorUnmap(ctx: MonshiCtx): Promise<void> {
   delete map[tg];
   await saveMap(ctx, map);
   await ctx.reply('✅ تبدیل @' + tg + ' حذف شد.');
+}
+
+export async function cmdMirrorPost(ctx: MonshiCtx): Promise<void> {
+  const cfg = await loadMirrorConfig(ctx.app);
+  if (!cfg.active) return void (await ctx.reply('اول راه‌اندازی را کامل کنید: /mirror_setup'));
+  const ref = commandArgs(ctx)[0] ?? '';
+  const id = parsePostRef(ref, cfg.tg!);
+  if (!id) return void (await ctx.reply('لینک یا شماره‌ی یک پست همین کانال را بفرستید، مثلاً:\n/mirror_post https://t.me/' + (cfg.tg!.username ?? 'c/…') + '/123'));
+  const r = await mirrorOne(ctx.app, cfg.tg!, id);
+  await ctx.reply(r.result === 'queued' ? '⏳ پست ' + id + ' در صف انتشار ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).'
+    : r.result === 'exists' ? 'این پست قبلاً در ایتا منتشر شده یا در صف است.'
+    : '❌ پست ' + id + ' خوانده نشد: ' + r.error);
+}
+
+export async function cmdMirrorLast(ctx: MonshiCtx): Promise<void> {
+  const cfg = await loadMirrorConfig(ctx.app);
+  if (!cfg.active) return void (await ctx.reply('اول راه‌اندازی را کامل کنید: /mirror_setup'));
+  const raw = (commandArgs(ctx)[0] ?? '1').replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_LAST) return void (await ctx.reply('تعداد را بین ۱ و ' + MAX_LAST + ' بفرستید: /mirror_last 2'));
+  const r = await mirrorLast(ctx.app, cfg.tg!, n);
+  if ('error' in r) return void (await ctx.reply('❌ ' + r.error));
+  await ctx.reply((r.queued ? '⏳ ' + r.queued + ' پیام از ' + r.posts + ' پست آخر به ترتیب در صف انتشار ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).' : 'پستی به صف اضافه نشد.') +
+    (r.exists ? '\n' + r.exists + ' پیام قبلاً منتشر شده یا در صف بود.' : '') +
+    (r.failed.length ? '\n⚠️ خوانده نشد: ' + r.failed.join('، ') : ''));
 }
 
 // ─── delete buttons ─────────────────────────────────────────────────────────

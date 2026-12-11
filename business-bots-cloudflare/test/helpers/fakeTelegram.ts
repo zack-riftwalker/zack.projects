@@ -23,6 +23,8 @@ export function makeFakeTelegram() {
   const rules: Rule[] = [];
   let mid = 1000;
   const botName: Record<string, string> = {};
+  // channel posts forwardMessage can read: 'chatId:messageId' → message content
+  const channelPosts = new Map<string, any>();
 
   const canned = (call: Call): any => {
     const { method, payload, token } = call;
@@ -39,6 +41,8 @@ export function makeFakeTelegram() {
         const uid = String(payload?.business_connection_id).startsWith('foreign') ? 9999 : 5001;
         return { id: payload?.business_connection_id, user: { id: uid, is_bot: false, first_name: 'Owner' }, user_chat_id: uid, date: 0, rights: { can_reply: true }, is_enabled: true };
       }
+      case 'forwardMessage':
+        return { message_id: ++mid, date: 0, chat: { id: payload?.chat_id, type: 'private' }, ...channelPosts.get(payload?.from_chat_id + ':' + payload?.message_id) };
       case 'copyMessage':
         return { message_id: ++mid };
       case 'getFile':
@@ -68,6 +72,9 @@ export function makeFakeTelegram() {
       if (md) {
         return { ok: false, error_code: 400, description: "Bad Request: can't parse entities: " + md } as any;
       }
+      if (method === 'forwardMessage' && !channelPosts.has((payload as any)?.from_chat_id + ':' + (payload as any)?.message_id)) {
+        return { ok: false, error_code: 400, description: 'Bad Request: message to forward not found' } as any;
+      }
       const rule = rules.find((r) => r.times !== 0 && r.method === method && r.when(call));
       if (rule) {
         if (rule.times > 0) rule.times -= 1;
@@ -83,6 +90,8 @@ export function makeFakeTelegram() {
     calls,
     makeApi,
     setBotName(token: string, name: string) { botName[token] = name; },
+    /** a channel post that forwardMessage can return (Bot API can't read channel history otherwise) */
+    setChannelPost(chatId: number, messageId: number, content: any) { channelPosts.set(chatId + ':' + messageId, content); },
     /** Make matching calls fail with a Telegram error. times<0 = always. */
     fail(method: string, when: (c: Call) => boolean, code = 403, description = 'Forbidden: bot was blocked by the user', times = -1) {
       rules.push({ method, when, code, description, times });
