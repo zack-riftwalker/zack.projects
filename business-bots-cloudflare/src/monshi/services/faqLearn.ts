@@ -61,7 +61,7 @@ export interface LearnJob {
   error?: string;
 }
 
-export type LearnTickResult = { kind: 'done'; added: number } | { kind: 'failed'; error: string };
+export type LearnTickResult = { kind: 'done'; added: number } | { kind: 'failed'; error: string } | { kind: 'stale' };
 
 // ── redaction ────────────────────────────────────────────────────────────────
 /** Removes personal / payment / account data before anything is sent to Gemini (and from Gemini's output). */
@@ -476,9 +476,21 @@ export async function runFaqLearnTick(app: MonshiApp): Promise<LearnTickResult |
   if (!job || job.status !== 'running' || job.lease_until > now) return null;
   // claim: only one tick may work on the job (a slow Gemini call can outlast the minute)
   const rev = newRev(now);
-  if (!(await app.db.patchAppStateJson(LEARN_STATE_KEY, '$.rev', job.rev, JSON.stringify({ rev, lease_until: now + LEASE_MS })))) return null;
+  // a lease left behind (every finished step clears it) means the previous tick died mid-step (e.g. killed during
+  // the Gemini call): that counts as a failure, persisted with the claim so repeated crashes still add up
+  const crashed = job.lease_until > 0;
+  const failures = job.failures + (crashed ? 1 : 0);
+  const claim = JSON.stringify({ rev, lease_until: now + LEASE_MS, failures });
+  if (!(await app.db.patchAppStateJson(LEARN_STATE_KEY, '$.rev', job.rev, claim))) return null;
   job.rev = rev;
   job.lease_until = now + LEASE_MS;
+  job.failures = failures;
+  if (now - job.started_at >= STALE_JOB_MS) {
+    await failJob(app, job, 'stale');
+    return { kind: 'stale' };
+  }
+  if (crashed) console.warn('⚠️ faq-learn: previous step did not finish (' + failures + '/' + MAX_FAILURES + ')');
+  if (failures >= MAX_FAILURES) return failJob(app, job, 'مرحله‌ی قبلی چند بار نیمه‌کاره ماند');
   if (!app.cfg.geminiKey) return failJob(app, job, 'GEMINI_API_KEY تنظیم نشده');
   return job.phase === 'extract' ? extractStep(app, job) : mergeStep(app, job);
 }

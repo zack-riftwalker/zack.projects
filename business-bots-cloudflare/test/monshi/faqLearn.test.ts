@@ -335,6 +335,42 @@ describe('faq-learn: the job', () => {
   });
 });
 
+describe('faq-learn: stuck jobs', () => {
+  const patch = (t: TestEnv, obj: Record<string, unknown>) =>
+    q(t.monshiDb, 'UPDATE app_state SET value = json_patch(value, ?) WHERE key = ?', JSON.stringify(obj), LEARN_STATE_KEY);
+
+  it('a job older than 6 hours is stopped once and the owner is told to run /faq_learn again', async () => {
+    const { t, g } = await setupJob([cands({ question: 'ارسال دارید؟' })]);
+    await learn(t);
+    patch(t, { started_at: Date.now() - 7 * 3600_000 });
+    t.tg.reset();
+    await t.cron();
+    expect(g.calls).toHaveLength(0);
+    expect(job(t)).toMatchObject({ status: 'failed', lease_until: 0 });
+    expect(t.tg.texts(OWNER.id)).toHaveLength(1);
+    expect(lastOwnerText(t)).toContain('یادگیری سؤال‌ها متوقف شد');
+    expect(lastOwnerText(t)).toContain('/faq_learn');
+    await t.cron();
+    expect(t.tg.texts(OWNER.id)).toHaveLength(1); // told once
+    await learn(t);
+    expect(job(t).status).toBe('running');
+  });
+
+  it('a lease left by a tick that died counts as a failure; the third one stops the job', async () => {
+    const { t, g } = await setupJob([500]);
+    await learn(t);
+    patch(t, { lease_until: Date.now() - 1000 }); // the previous tick died mid-step
+    await t.cron(); // crash (1) + this Gemini error (2)
+    expect(job(t)).toMatchObject({ status: 'running', failures: 2, lease_until: 0 });
+    patch(t, { lease_until: Date.now() - 1000 }); // died again
+    t.tg.reset();
+    await t.cron();
+    expect(g.calls).toHaveLength(1); // no new Gemini call
+    expect(job(t).status).toBe('failed');
+    expect(lastOwnerText(t)).toContain('تحلیل FAQ متوقف شد');
+  });
+});
+
 describe('faq-learn: review', () => {
   it('✅ adds the FAQ through the shared path (enabled, embedding later, cache-safe); a double tap adds it once', async () => {
     const g = fakeLearnGemini([cands({ question: 'ارسال دارید؟', answer: 'بله به همه جا', keywords: ['ارسال', 'پست'], frequency: 5 })]);

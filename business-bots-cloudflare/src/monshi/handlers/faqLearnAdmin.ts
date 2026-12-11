@@ -168,6 +168,10 @@ export async function approveEditedCandidate(ctx: MonshiCtx, id: number, questio
 /** Tells the owner (only the owner: the buttons are admin-only) that the /faq_learn job ended. */
 export async function announceFaqLearn(app: MonshiApp, result: LearnTickResult): Promise<void> {
   const chatId = app.cfg.adminId;
+  if (result.kind === 'stale') {
+    await app.api.sendMessage(chatId, '⏱ یادگیری سؤال‌ها متوقف شد (بیش از حد طول کشید)؛ دوباره /faq_learn بزنید.');
+    return;
+  }
   if (result.kind === 'failed') {
     await app.api.sendMessage(chatId, `❌ تحلیل FAQ متوقف شد: ${result.error}\nدوباره امتحان کن: /faq_learn`);
     return;
