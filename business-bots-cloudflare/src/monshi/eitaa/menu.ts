@@ -27,14 +27,21 @@ export const MAX_REPLY_UNITS = 4000;
 export async function loadEitaaProducts(app: MonshiApp): Promise<EitaaProduct[] | null> {
   const store = app.apps.store;
   if (!store) return null;
-  const rows = await store.db.getEitaaProducts();
+  return orderCatalogRows(await store.db.getEitaaProducts());
+}
+
+/**
+ * Rows of getEitaaProducts → the store catalog order (standalone products and groups by sort_order, a group's options
+ * by sortOptions). Shared with the Eitaa mini app, so its list and «خرید N» numbers match the chat menu.
+ */
+export function orderCatalogRows<T extends EitaaProduct & { group_sort?: number | null }>(rows: T[]): T[] {
   const groups = [...new Set(rows.filter((p) => p.group_id != null).map((p) => p.group_id!))]
     .map((id) => ({ id, name: '', sort_order: rows.find((p) => p.group_id === id)!.group_sort ?? 0 }));
-  const ordered: EitaaProduct[] = [];
+  const ordered: T[] = [];
   for (const e of buildCatalogEntries(rows, groups)) {
     const id = Number(e.callback.replace(/^cust_(prod|grp)_/, ''));
     if (e.callback.startsWith('cust_prod_')) ordered.push(rows.find((p) => p.id === id)!);
-    else ordered.push(...sortOptions(rows.filter((p) => p.group_id === id)));
+    else ordered.push(...(sortOptions(rows.filter((p) => p.group_id === id)) as T[]));
   }
   return ordered;
 }

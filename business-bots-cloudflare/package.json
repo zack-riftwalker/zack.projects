@@ -6,6 +6,7 @@
     "dev": "wrangler dev --test-scheduled",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
+    "build:miniapp": "node scripts/build-miniapp-assets.mjs",
     "test": "vitest run",
     "build:check": "wrangler deploy --dry-run --outdir dist",
     "db:migrate:remote": "npm run db:backup && wrangler d1 migrations apply STORE_DB --remote && wrangler d1 migrations apply MONSHI_DB --remote",
