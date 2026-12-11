@@ -25,6 +25,27 @@ describe('faq-learn: redaction', () => {
     expect(redact('ارسال ۲ روزه است')).toBe('ارسال 2 روزه است');
   });
 
+  it('masks phone / card / IBAN numbers in any common grouping and digit script, landlines and tg:// links', () => {
+    for (const s of [
+      '0912 345 67 89', '0912-345-67-89', '۰۹۱۲ ۳۴۵ ۶۷ ۸۹', '٠٩١٢-٣٤٥-٦٧-٨٩', '۰۹۱۲\u200c۳۴۵\u200c۶۷۸۹', '+98 912 345 67 89',
+      '021-88776655', '۰۲۱ ۸۸۷۷ ۶۶۵۵', '6037  9975  1234  5678', '6037_9975_1234_5678',
+      'شبا: 12 0570 0000 0000 1234 5678 90',
+    ]) {
+      const r = redact(s);
+      expect(r, s).not.toMatch(/\d{3}/);
+      expect(r, s).toMatch(/\[(شماره|کارت|شبا)\]/);
+    }
+    expect(redact('کانال tg://resolve?domain=myshop')).toBe('کانال [لینک]');
+    expect(redact('رمزش abc123 هست')).toBe('رمزش [حذف] هست');
+    expect(redact('password Secret99')).toBe('password [حذف]');
+  });
+
+  it('still keeps ordinary numbers, dates and prices after the wider digit matching', () => {
+    expect(redact('قیمت ۱٬۲۰۰٬۰۰۰ تومن، ارسال ۲ تا ۳ روز، تاریخ 1403/09/20')).toBe('قیمت 1٬200٬000 تومن، ارسال 2 تا 3 روز، تاریخ 1403/09/20');
+    expect(redact('رمز رو فراموش کردم')).toBe('رمز رو فراموش کردم');
+    expect(redact('سفارش 12345 و 67890')).toBe('سفارش 12345 و 67890');
+  });
+
   it('masks a bare 16-digit card and long tokens', () => {
     expect(redact('6037991122334455')).toBe('[کارت]');
     expect(redact('key sk_live_9f8a7b6c5d4e3f2a1b0c')).toBe('key [توکن]');
@@ -376,6 +397,20 @@ describe('faq-learn: review', () => {
     const texts = t.tg.texts(OWNER.id);
     expect(texts.at(-2)).toContain('✅ FAQ #1 ذخیره شد');
     expect(texts.at(-1)).toContain('همه پیشنهادها بررسی شد');
+  });
+
+  it('an error after the FAQ was inserted does not put the candidate back to pending (no duplicate FAQ on a re-tap)', async () => {
+    const t = makeTestEnv({ store: false });
+    t.monshiDb.sqlite.prepare("INSERT INTO faq_candidates (question, answer, keywords, status) VALUES ('ارسال دارید؟', 'بله', 'ارسال', 'pending')").run();
+    // the approving → approved update fails once (e.g. a D1 hiccup) after the FAQ row was already written
+    t.monshiDb.sqlite.exec("CREATE TABLE fail_once (n INTEGER); INSERT INTO fail_once VALUES (1);" +
+      "CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON faq_candidates WHEN NEW.status = 'approved' AND (SELECT COUNT(*) FROM fail_once) > 0 " +
+      "BEGIN SELECT RAISE(ABORT, 'boom'); END;");
+    await tap(t, 'fl_ok:1');
+    t.monshiDb.sqlite.exec('DELETE FROM fail_once');
+    await tap(t, 'fl_ok:1');
+    expect(faqs(t)).toHaveLength(1);
+    expect(one(t.monshiDb, 'SELECT status FROM faq_candidates WHERE id = 1').status).not.toBe('pending');
   });
 
   it('/faq_review with nothing pending, and notify-only accounts cannot press review buttons', async () => {

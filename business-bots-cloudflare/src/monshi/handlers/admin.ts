@@ -16,6 +16,7 @@ import * as faqAdmin from './faqAdmin';
 import * as orderAdmin from './orderAdmin';
 import { buildMenu, buildProductReply, DEFAULT_GREETING, loadEitaaProducts } from '../eitaa/menu';
 import { sendEitaaToSelf } from '../eitaa/poll';
+import { MONSHI_ADMIN_COMMANDS } from '../commands';
 
 export const DAY_ALIASES: Record<string, string> = {
   sat: 'sat', 'شنبه': 'sat',
@@ -114,6 +115,9 @@ export const HELP_TEXT =
   '/cancel — لغو ویزارد در حال انجام';
 
 export async function cmdStart(ctx: MonshiCtx): Promise<void> {
+  // the owner's own ☰ menu (only their chat; only the owner reaches /start here) — a failure never blocks /start
+  await ctx.api.setMyCommands(MONSHI_ADMIN_COMMANDS, { scope: { type: 'chat', chat_id: ctx.app.cfg.adminId } })
+    .catch((err) => console.warn('⚠️ [Monshi] setMyCommands failed:', err?.message ?? err));
   await ctx.reply(
     'سلام 👋 من منشی فروشگاه شما هستم.\n' +
     'برای فعال‌شدن، از گوشی خودتان به مسیر زیر بروید و من را وصل کنید:\n' +

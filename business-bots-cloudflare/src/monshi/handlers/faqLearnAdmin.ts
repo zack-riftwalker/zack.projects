@@ -86,14 +86,18 @@ export async function cmdFaqReview(ctx: MonshiCtx): Promise<void> {
 /** pending → approved through the shared FAQ path; null when someone (a double tap) got there first. */
 async function approve(app: MonshiApp, id: number, question: string, answer: string, keywords: string): Promise<number | null> {
   if (!(await app.db.claimFaqCandidate(id))) return null;
+  let faqId: number;
   try {
-    const faqId = await saveNewFaq(app, question, answer, keywords);
-    await app.db.finishFaqCandidate(id, faqId);
-    return faqId;
+    faqId = await saveNewFaq(app, question, answer, keywords);
   } catch (err) {
+    // nothing was added: the suggestion can be approved again
     await app.db.releaseFaqCandidate(id).catch(() => {});
     throw err;
   }
+  // the FAQ exists now: never release back to pending (a re-tap would add it twice); a failed bookkeeping update
+  // leaves the row in «approving», which reads as already reviewed
+  await app.db.finishFaqCandidate(id, faqId).catch((err) => console.warn('⚠️ faq-learn: finishFaqCandidate failed:', err?.message ?? err));
+  return faqId;
 }
 
 const ALREADY_REVIEWED = 'ℹ️ این پیشنهاد قبلاً بررسی شده.';

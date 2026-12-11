@@ -303,3 +303,40 @@ describe('monshi: {sales_bot} placeholder', () => {
     expect(lastEdit(t).text).toContain('A @shop_bot B @shop_bot');
   });
 });
+
+describe('monshi admin: ☰ command menu', () => {
+  it("the owner's /start sets an owner-only menu (chat scope) of real commands with Persian descriptions", async () => {
+    const { MONSHI_ADMIN_COMMANDS } = await import('../../src/monshi/commands');
+    const t = makeTestEnv({ store: false, notify: '6001' });
+    await owner(t, '/start');
+    const calls = t.tg.of('setMyCommands');
+    expect(calls).toHaveLength(1); // no global (default-scope) menu: customers see no admin commands
+    expect(calls[0].payload.scope).toEqual({ type: 'chat', chat_id: OWNER.id });
+    const names = calls[0].payload.commands.map((c: any) => c.command);
+    for (const c of ['faq_learn', 'faq_review', 'faq_list', 'faq_add', 'faq_edit', 'orders', 'order_add', 'eitaa', 'resume_chat']) expect(names).toContain(c);
+    expect(calls[0].payload.commands.find((c: any) => c.command === 'faq_learn').description).toContain('یادگیری سؤال‌های پرتکرار از چت‌ها');
+    expect(calls[0].payload.commands.find((c: any) => c.command === 'faq_review').description).toContain('بررسی پیشنهادهای سؤال آماده');
+    for (const c of MONSHI_ADMIN_COMMANDS) {
+      expect(c.command).toMatch(/^[a-z0-9_]{1,32}$/);
+      expect(c.description.length).toBeGreaterThan(0);
+      expect(c.description.length).toBeLessThanOrEqual(256);
+    }
+    // every menu entry is a registered owner command (each one answers)
+    for (const c of MONSHI_ADMIN_COMMANDS) {
+      const before = t.tg.calls.length;
+      await owner(t, '/' + c.command);
+      expect(t.tg.calls.length, '/' + c.command).toBeGreaterThan(before);
+    }
+    // a notify-only account's /start sets nothing
+    const n = t.tg.of('setMyCommands').length;
+    await t.send('monshi', textUpdate({ id: 6001, first_name: 'N' }, '/start'));
+    expect(t.tg.of('setMyCommands')).toHaveLength(n);
+  });
+
+  it('a failing setMyCommands only warns; /start still answers', async () => {
+    const t = makeTestEnv({ store: false });
+    t.tg.fail('setMyCommands', () => true, 400, 'Bad Request: boom');
+    await owner(t, '/start');
+    expect(last(t)).toContain('من منشی فروشگاه شما هستم');
+  });
+});

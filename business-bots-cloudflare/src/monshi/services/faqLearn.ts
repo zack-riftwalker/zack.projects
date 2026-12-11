@@ -67,16 +67,21 @@ export type LearnTickResult = { kind: 'done'; added: number } | { kind: 'failed'
 /** Removes personal / payment / account data before anything is sent to Gemini (and from Gemini's output). */
 export function redact(text: string): string {
   let t = normalizeDigits(text);
-  t = t.replace(/(?:https?:\/\/|www\.)\S+/gi, '[لینک]');
+  // invisible joiners / no-break spaces between digits (e.g. «۰۹۱۲‌۳۴۵‌۶۷۸۹») count as a space
+  t = t.replace(/(?<=\d)[\u200b-\u200f\u00a0\u202f\u2009]+(?=\d)/g, ' ');
+  t = t.replace(/(?:https?:\/\/|www\.|tg:\/\/)\S+/gi, '[لینک]');
   t = t.replace(/(?<![\w.])(?:t\.me|telegram\.me|eitaa\.com|ble\.ir|rubika\.ir)\/\S+/gi, '[لینک]');
   t = t.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[ایمیل]');
   t = t.replace(/(?<![A-Za-z0-9])IR[\s-]?\d{2}(?:[\s-]?\d){22}(?!\d)/gi, '[شبا]');
-  t = t.replace(/(?<!\d)\d{24}(?!\d)/g, '[شبا]');
-  t = t.replace(/(?<!\d)\d{4}(?:[\s-]?\d{4}){3}(?!\d)/g, '[کارت]');
+  t = t.replace(/(?<!\d)\d{2}(?:[\s_-]{0,3}\d){22}(?!\d)/g, '[شبا]'); // 24 digits however grouped (before the card rule)
+  t = t.replace(/(?<!\d)\d{4}(?:[\s_-]{0,3}\d{4}){3}(?!\d)/g, '[کارت]');
   t = t.replace(/(?<![\d+])(?:\+98|0098|0)?9\d{2}[\s-]?\d{3}[\s-]?\d{4}(?!\d)/g, '[شماره]');
   t = t.replace(/(?<![\w@])@[A-Za-z][A-Za-z0-9_]{3,}/g, '[یوزرنیم]');
   t = t.replace(/((?:password|pass|رمز\s*عبور|رمز|پسورد|کد\s*(?:ورود|تایید|تأیید))\s*[:：=]\s*)\S+/gi, '$1[حذف]');
-  t = t.replace(/(?<!\d)\d{10,}(?!\d)/g, '[شماره]');
+  // no colon: only a token that looks like a credential (has a Latin letter or a digit), so «رمز رو فراموش کردم» stays
+  t = t.replace(/((?:password|pass|رمز\s*عبور|رمز|پسورد|کد\s*(?:ورود|تایید|تأیید))(?:ش|م|ت|تون|مون)?\s+)(?=[^\s\[]*[A-Za-z0-9])[^\s\[]+/gi, '$1[حذف]');
+  // any 10+ digit number however it is grouped (phones as 0912 345 67 89 / 021-88776655, IBAN without «IR», national id)
+  t = t.replace(/(?<![\d[])\+?\d(?:[\s_-]{0,3}\d){9,}(?!\d)/g, '[شماره]');
   t = t.replace(/(?<![A-Za-z0-9_-])(?=[A-Za-z_-]*\d)(?=[0-9_-]*[A-Za-z])[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, '[توکن]');
   return t;
 }
