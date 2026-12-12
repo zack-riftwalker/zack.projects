@@ -1091,7 +1091,7 @@ describe('mirror: media staged in Saved Messages, then forwarded', () => {
 // ─── documents to Saved Messages (/eitaa on a document) and /mirror_debug html ─
 
 import { crc32, docVariants, zipOne } from '../../src/monshi/mirror/docs';
-import { DOC_TESTS } from '../../src/monshi/mirror/debug';
+import { DOC_TESTS, HTML2_TESTS } from '../../src/monshi/mirror/debug';
 import { createHash } from 'node:crypto';
 
 let docMid = 50_000;
@@ -1108,21 +1108,17 @@ function docWithCaption(fileId: string, fileName: string, mime: string, size = 1
 }
 
 describe('documents: variants and zip', () => {
-  it('lists the ways for .html (stated MIME first, zipped last) and drops duplicates', () => {
+  it('lists the ways: .html → stated MIME, then .html.txt (Eitaa refuses the name .html); others → MIME ways; never a zip', () => {
     expect(docVariants('page.html', 'text/html').map((v) => [v.mime, v.name, v.force, !!v.zip])).toEqual([
       ['text/html', 'page.html', true, false],
-      ['application/octet-stream', 'page.html', true, false],
-      ['text/plain', 'page.html', true, false],
-      ['text/html', 'page.html', false, false],
-      ['text/html', 'page.htm', true, false],
       ['text/plain', 'page.html.txt', true, false],
-      ['application/zip', 'page.zip', true, true],
     ]);
+    expect(docVariants('Page.HTM').map((v) => [v.mime, v.name])).toEqual([['text/html', 'Page.HTM'], ['text/plain', 'Page.HTM.txt']]);
     // .txt: «text/plain» is already the stated type, so it isn't tried twice
     expect(docVariants('a.txt').map((v) => [v.mime, v.force, !!v.zip])).toEqual([
-      ['text/plain', true, false], ['application/octet-stream', true, false], ['text/plain', false, false], ['application/zip', true, true],
+      ['text/plain', true, false], ['application/octet-stream', true, false], ['text/plain', false, false],
     ]);
-    expect(docVariants('x.zip').some((v) => v.zip)).toBe(false);
+    for (const f of ['x.zip', 'a.pdf', 'b.html', 'noext']) expect(docVariants(f).some((v) => v.zip)).toBe(false);
   });
 
   it('crc32 and a one-file stored zip', () => {
@@ -1164,28 +1160,28 @@ describe('documents to the Eitaa Saved Messages', () => {
 
   it('a refused type falls through to the next way (fresh upload each), remembers what worked for that extension', async () => {
     const { t, e } = await setup({ configured: false });
-    await t.send('monshi', docWithCaption('H2', 'a.html', 'text/html'));
+    await t.send('monshi', docWithCaption('H2', 'a.pdf', 'application/pdf'));
     e.respond('upload.saveFilePart', OK, OK);
     e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_INVALID' }, sentReply(e, 5));
     await work(t);
     const sends = e.calls.filter((c) => c.method === 'messages.sendMedia').map(decodeCall);
-    expect(sends.map((x) => x.media.mime_type)).toEqual(['text/html', 'application/octet-stream']);
+    expect(sends.map((x) => x.media.mime_type)).toEqual(['application/pdf', 'application/octet-stream']);
     const parts = e.calls.filter((c) => c.method === 'upload.saveFilePart').map(decodeCall);
     expect(parts[0].file_id).not.toBe(parts[1].file_id);
     expect(t.tg.of('getFile')).toHaveLength(1);
     const last = ownerTexts(t).at(-1)!;
     expect(last).toContain('روش موفق: application/octet-stream');
-    expect(last).toContain('text/html: MEDIA_INVALID');
-    // the next .html starts with the way that worked
+    expect(last).toContain('application/pdf: MEDIA_INVALID');
+    // the next .pdf starts with the way that worked
     e.calls.length = 0;
-    await t.send('monshi', docWithCaption('H3', 'b.html', 'text/html'));
+    await t.send('monshi', docWithCaption('H3', 'b.pdf', 'application/pdf'));
     e.respond('upload.saveFilePart', OK);
     e.respond('messages.sendMedia', sentReply(e, 6));
     await work(t, Date.now() + 1000);
     expect(decodeCall(e.calls.find((c) => c.method === 'messages.sendMedia')!).media.mime_type).toBe('application/octet-stream');
   });
 
-  it('the zipped way uploads a real zip; when every way is refused the owner gets the list', async () => {
+  it('no zipped way any more (Eitaa refuses .zip); when every way is refused the owner gets the list', async () => {
     const { t, e } = await setup({ configured: false });
     await t.send('monshi', docWithCaption('H4', 'c.html', 'text/html'));
     const n = docVariants('c.html', 'text/html').length;
@@ -1194,8 +1190,7 @@ describe('documents to the Eitaa Saved Messages', () => {
     await work(t);
     const parts = e.calls.filter((c) => c.method === 'upload.saveFilePart').map(decodeCall);
     expect(parts).toHaveLength(n);
-    const zip = Buffer.from(parts.at(-1).bytes);
-    expect(zip.readUInt32LE(0)).toBe(0x04034b50);
+    expect(parts.every((x) => Buffer.from(x.bytes).readUInt32LE(0) !== 0x04034b50)).toBe(true);
     expect(rows(t)[0].status).toBe('failed');
     const last = ownerTexts(t).at(-1)!;
     expect(last).toContain('به هیچ روشی قبول نکرد');
@@ -1253,6 +1248,37 @@ describe('documents to the Eitaa Saved Messages', () => {
     expect(report).toContain('MEDIA_EMPTY16');
     expect(report).toContain('✅ D2');
     expect(report).toContain('✅ D11');
+  });
+
+  it('/mirror_debug html2: which name Eitaa checks; real HTML each time, accepted ones are kept for the owner to inspect', async () => {
+    const { t, e } = await setup({ configured: false });
+    const n = HTML2_TESTS.length;
+    e.respond('upload.saveFilePart', ...Array.from({ length: n }, () => OK));
+    const empty = { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY16 - ' };
+    // H1 accepted, the rest refused
+    e.respond('messages.sendMedia', sentReply(e, 200), ...Array.from({ length: n - 1 }, () => empty));
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug html2'));
+    const calls = e.calls.map((c) => [c.method, decodeCall(c)] as const);
+    const parts = calls.filter(([m]) => m === 'upload.saveFilePart').map(([, c]) => c);
+    const sends = calls.filter(([m]) => m === 'messages.sendMedia').map(([, c]) => c);
+    expect(sends).toHaveLength(n);
+    expect(parts.every((x) => Buffer.from(x.bytes).toString().startsWith('<!doctype html>'))).toBe(true);
+    // H1: inputFile.name differs from the filename attribute; H2 the reverse; H3 no attribute at all
+    expect(sends[0].media.file.name).toBe('file.txt');
+    expect(sends[0].media.attributes[0].file_name).toBe('test.html');
+    expect(sends[1].media.file.name).toBe('test.html');
+    expect(sends[1].media.attributes[0].file_name).toBe('test.txt');
+    expect(sends[2].media.file.name).toBe('test.html');
+    expect(sends[2].media.attributes).toEqual([]);
+    const names = sends.map((x) => x.media.attributes[0]?.file_name);
+    for (const f of ['test.HTML', 'test.Html', 'test.html.', 'test.html ', 'test.html\u200f', 'test.html\u200e', 'test.htm', 'test.xhtml', 'test.shtml', 'test.mhtml']) expect(names).toContain(f);
+    expect(sends.at(-1)!.media).toMatchObject({ mime_type: 'text/plain', attributes: [{ file_name: 'test.html' }] });
+    // nothing deleted: the owner looks at how the accepted file shows up
+    expect(e.calls.some((c) => c.method === 'messages.deleteMessages')).toBe(false);
+    const report = ownerTexts(t).at(-1)!;
+    expect(report).toContain('✅ H1');
+    expect(report).toContain('❌ H2');
+    expect(report).toContain('Saved Messages ایتا مانده‌اند');
   });
 
   it('a document upload (saved or mirrored) carries the real md5; a photo keeps ""', async () => {

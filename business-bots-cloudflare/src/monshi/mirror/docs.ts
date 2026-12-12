@@ -1,7 +1,8 @@
 /**
  * Sending a file to Eitaa as a document, with fallbacks: Eitaa has lately refused some files (e.g. .html) by type.
- * docVariants lists the ways to try, in order (stated MIME → octet-stream → text/plain → no force_file → .htm → zipped);
- * the first that Eitaa accepts wins. zipOne makes a «stored» (uncompressed) zip of one file, for the last resort.
+ * docVariants lists the ways to try, in order (stated MIME → octet-stream → text/plain → no force_file; for .html the
+ * stated MIME → .html.txt);
+ * the first that Eitaa accepts wins. zipOne makes a «stored» (uncompressed) zip of one file (used by /mirror_debug).
  */
 
 export interface DocVariant {
@@ -26,18 +27,20 @@ export const extOf = (name: string): string => (/\.([A-Za-z0-9]{1,8})$/.exec(nam
 
 export function docVariants(fileName: string, mime?: string): DocVariant[] {
   const ext = extOf(fileName);
-  const base = ext ? fileName.slice(0, -(ext.length + 1)) : fileName;
   const stated = mime || MIME[ext] || 'application/octet-stream';
-  const list: DocVariant[] = [
-    { label: stated, mime: stated, name: fileName, force: true },
-    { label: 'application/octet-stream', mime: 'application/octet-stream', name: fileName, force: true },
-    { label: 'text/plain', mime: 'text/plain', name: fileName, force: true },
-    { label: stated + ' without force_file', mime: stated, name: fileName, force: false },
-  ];
-  if (ext === 'html') list.push({ label: '.htm', mime: 'text/html', name: base + '.htm', force: true });
-  // renamed so Eitaa sees a plain text file; the content is unchanged (rename it back to open it in a browser)
-  if (ext === 'html' || ext === 'htm') list.push({ label: '.' + ext + '.txt', mime: 'text/plain', name: fileName + '.txt', force: true });
-  if (ext !== 'zip') list.push({ label: 'zipped (.zip)', mime: 'application/zip', name: (base || 'file') + '.zip', force: true, zip: true });
+  const list: DocVariant[] = [{ label: stated, mime: stated, name: fileName, force: true }];
+  if (ext === 'html' || ext === 'htm') {
+    // /mirror_debug doc: Eitaa refuses any file named .html (MEDIA_EMPTY16) whatever the MIME, md5 or part call, but
+    // the same bytes named .html.txt pass. Renamed so Eitaa sees a plain text file; the content is unchanged.
+    list.push({ label: '.' + ext + '.txt', mime: 'text/plain', name: fileName + '.txt', force: true });
+  } else {
+    list.push(
+      { label: 'application/octet-stream', mime: 'application/octet-stream', name: fileName, force: true },
+      { label: 'text/plain', mime: 'text/plain', name: fileName, force: true },
+      { label: stated + ' without force_file', mime: stated, name: fileName, force: false },
+    );
+  }
+  // no zipped fallback: Eitaa refuses a .zip too (MEDIA_EMPTY17)
   const seen = new Set<string>();
   return list.filter((v) => {
     const k = v.mime + '|' + v.name + '|' + v.force + '|' + !!v.zip;

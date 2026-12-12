@@ -8,7 +8,7 @@ import { call } from '../eitaa/client';
 import { loadSession } from '../eitaa/session';
 import { eitaaInputChannel, K_EITAA, K_ENABLED, K_FLOOD, K_MAP, K_TG, loadMirrorConfig, type EitaaChannel, type TgChannel } from '../mirror/config';
 import { MirrorDb } from '../mirror/db';
-import { runMirrorDebug } from '../mirror/debug';
+import { runMirrorDebug, type DebugMode } from '../mirror/debug';
 import { MAX_LAST, mirrorLast, mirrorOne, parsePostRef } from '../mirror/backfill';
 import { cleanUsername, extractPost, TYPE_FA, type MirrorPayload } from '../mirror/transform';
 import type { MonshiCtx } from '../types';
@@ -253,14 +253,15 @@ export async function cmdMirrorDebug(ctx: MonshiCtx): Promise<void> {
   const s = await loadSession(ctx.app);
   if (!s) return void (await ctx.reply('❌ اول اکانت ایتا را وصل کنید: /eitaa'));
   const arg = commandArgs(ctx)[0];
-  const mode = arg === 'hosts' ? 'hosts' : arg === 'doc' || arg === 'html' ? 'doc' : 'sizes';
-  await ctx.reply('🧪 آزمایش ارسال ' + (mode === 'doc' ? 'فایل (سند)' : 'عکس') + ' به Saved Messages ایتای خودتان (عمومی نیست)…');
+  const mode: DebugMode = arg === 'hosts' ? 'hosts' : arg === 'html2' ? 'html2' : arg === 'doc' || arg === 'html' ? 'doc' : 'sizes';
+  await ctx.reply('🧪 آزمایش ارسال ' + (mode === 'doc' || mode === 'html2' ? 'فایل (سند)' : 'عکس') + ' به Saved Messages ایتای خودتان (عمومی نیست)…');
   const r = await runMirrorDebug(ctx.app, s, mode);
   const ok = r.results.find((x) => x.ok);
   await ctx.reply(
     '🧪 نتیجه‌ی آزمایش آپلود ایتا (upload host: ' + r.host.replace(/^https:\/\//, '').replace(/\/.*$/, '') + ')\n\n' +
     r.results.map((x) => (x.ok ? '✅ ' : '❌ ') + x.name + '\n   ' + x.detail).join('\n') +
     '\n\n' + (ok ? '✅ روش موفق پیدا شد' + (r.deleted ? ' (پیام آزمایشی پاک شد).' : r.deleted === false ? ' (پیام آزمایشی پاک نشد؛ دستی پاکش کنید).' : '.') : '❌ هیچ روشی موفق نشد.') +
+    (mode === 'html2' && ok ? '\n📂 فایل‌های موفق در Saved Messages ایتا مانده‌اند: در ایتا (و بعد از فوروارد به یک نفر دیگر) ببینید کدام با نام و پسوند .html نمایش داده و دانلود می‌شود و در مرورگر باز می‌شود؛ نتیجه را بگویید و بعد پاکشان کنید.' : '') +
     '\nاین پیام را برای پشتیبانی/توسعه‌دهنده بفرستید.',
     { link_preview_options: { is_disabled: true } },
   );

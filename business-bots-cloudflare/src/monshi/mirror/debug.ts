@@ -162,6 +162,10 @@ export interface DocTest {
   /** peer + totalFileSize on saveFilePart (web client) vs the plain 3-field call (EitaaSharp) */
   extra: boolean;
   force: boolean;
+  /** inputFile.name when it differs from the documentAttributeFilename name (default: file) */
+  upName?: string;
+  /** documentAttributeFilename name (default: file); null = no filename attribute at all */
+  attr?: string | null;
 }
 
 /**
@@ -182,6 +186,31 @@ export const DOC_TESTS: DocTest[] = [
   { name: 'D11: test.zip application/zip, md5', data: 'zip', file: 'test.zip', mime: 'application/zip', md5: true, extra: true, force: true },
 ];
 
+const h = (name: string, file: string, mime: string, more: Partial<DocTest> = {}): DocTest => ({ name, data: 'html', file, mime, md5: true, extra: true, force: true, ...more });
+
+/**
+ * Round 4 (html2): D1–D5 and D10 (test.html.txt) passed, every .html (D6–D9) got MEDIA_EMPTY16 and the zip 17: the
+ * same bytes pass under another name, so Eitaa checks the name. Which name — inputFile.name or the filename
+ * attribute — and how (case, last extension only, trailing characters, related extensions)? Every body is real HTML.
+ */
+export const HTML2_TESTS: DocTest[] = [
+  h('H1: inputFile.name file.txt, attribute test.html', 'test.html', 'text/html', { upName: 'file.txt' }),
+  h('H2: inputFile.name test.html, attribute test.txt', 'test.txt', 'text/plain', { upName: 'test.html' }),
+  h('H3: inputFile.name test.html, no filename attribute', 'test.html', 'text/html', { attr: null }),
+  h('H4: inputFile.name file.txt, no filename attribute, text/html', 'file.txt', 'text/html', { attr: null }),
+  h('H5: test.HTML', 'test.HTML', 'text/html'),
+  h('H6: test.Html', 'test.Html', 'text/html'),
+  h('H7: test.html. (trailing dot)', 'test.html.', 'text/html'),
+  h('H8: "test.html " (trailing space)', 'test.html ', 'text/html'),
+  h('H9: test.html + U+200F at the end', 'test.html\u200f', 'text/html'),
+  h('H10: test.html + U+200E at the end', 'test.html\u200e', 'text/html'),
+  h('H11: test.htm', 'test.htm', 'text/html'),
+  h('H12: test.xhtml application/xhtml+xml', 'test.xhtml', 'application/xhtml+xml'),
+  h('H13: test.shtml', 'test.shtml', 'text/html'),
+  h('H14: test.mhtml', 'test.mhtml', 'multipart/related'),
+  h('H15: test.html text/plain', 'test.html', 'text/plain'),
+];
+
 function docBytes(d: DocData): Uint8Array {
   switch (d) {
     case 'txt': return new TextEncoder().encode('سلام — mirror_debug test file\n');
@@ -194,11 +223,11 @@ function docBytes(d: DocData): Uint8Array {
 }
 
 /** doc mode: each DOC_TESTS way to Saved Messages, a fresh upload each on one upload host; every answer reported. */
-async function runDocDebug(app: MonshiApp, s: EitaaSession, host: string): Promise<{ results: VariantResult[]; sent: number[] }> {
+async function runDocDebug(app: MonshiApp, s: EitaaSession, host: string, tests: DocTest[]): Promise<{ results: VariantResult[]; sent: number[] }> {
   const results: VariantResult[] = [];
   const sent: number[] = [];
   const tag = host.replace(/^https:\/\//, '').replace(/\/.*$/, '') + ' ';
-  for (const t of DOC_TESTS) {
+  for (const t of tests) {
     if (app.apps.budget.remaining() < 5) {
       results.push({ name: t.name, ok: false, detail: 'skipped (out of this request\'s call budget)' });
       continue;
@@ -215,8 +244,9 @@ async function runDocDebug(app: MonshiApp, s: EitaaSession, host: string): Promi
       }
       step = 'sendMedia';
       const rid = randomLong();
-      const file = { _: 'inputFile', id: fileId, parts: 1, name: t.file, md5_checksum: t.md5 ? md5Hex(data) : '' };
-      const media = docMedia({ label: t.mime, mime: t.mime, name: t.file, force: t.force }, file);
+      const file = { _: 'inputFile', id: fileId, parts: 1, name: t.upName ?? t.file, md5_checksum: t.md5 ? md5Hex(data) : '' };
+      const media = docMedia({ label: t.mime, mime: t.mime, name: t.attr === undefined ? t.file : t.attr ?? '', force: t.force }, file);
+      if (t.attr === null) media.attributes = [];
       const r = await call(app, s, 'messages.sendMedia', { flags: 0, peer: { _: 'inputPeerSelf' }, media, message: '', random_id: rid }, host);
       const id = sentIds(r, [rid])[0] ?? undefined;
       if (id) sent.push(id);
@@ -228,14 +258,21 @@ async function runDocDebug(app: MonshiApp, s: EitaaSession, host: string): Promi
   return { results, sent };
 }
 
-export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: 'hosts' | 'sizes' | 'doc' = 'sizes'): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
+export type DebugMode = 'hosts' | 'sizes' | 'doc' | 'html2';
+
+export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: DebugMode = 'sizes'): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
   // one upload host for the whole run, so «same host» really is the same host
   const host = UPLOAD_ENDPOINTS[Math.floor(Math.random() * UPLOAD_ENDPOINTS.length)];
   const results: VariantResult[] = [];
   let deleted: boolean | undefined;
   const sent: number[] = [];
+  if (mode === 'html2') {
+    // the accepted ones stay in Saved Messages: the owner checks which of them opens/downloads as a real .html
+    const h = await runDocDebug(app, s, host, HTML2_TESTS);
+    return { host, results: h.results };
+  }
   if (mode === 'doc') {
-    const h = await runDocDebug(app, s, host);
+    const h = await runDocDebug(app, s, host, DOC_TESTS);
     if (h.sent.length) deleted = await call(app, s, 'messages.deleteMessages', { flags: 1, id: h.sent }).then(() => true, () => false);
     return { host, results: h.results, deleted };
   }
