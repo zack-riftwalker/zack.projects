@@ -147,6 +147,12 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
   // /mirror_setup: a post forwarded from the channel identifies it (before the free-text handler: a forwarded text post is text)
   owner.on('message', mirrorAdmin.onOwnerForward);
 
+  // a document with the caption /eitaa → the Eitaa Saved Messages (command handlers only see message text)
+  owner.on('message:document', async (ctx, next) => {
+    if (!/^\/eitaa(@\w+)?\s*$/i.test(ctx.message.caption ?? '')) return next();
+    await eitaaAdmin.cmdEitaa(ctx);
+  });
+
   // Plain owner text while waiting for typed input (custom hours / FAQ text / …)
   owner.on('message:text', async (ctx, next) => {
     if (ctx.message.entities?.some((e) => e.type === 'bot_command' && e.offset === 0)) return next();

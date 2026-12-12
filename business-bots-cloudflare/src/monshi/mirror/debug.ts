@@ -7,6 +7,7 @@ import type { MonshiApp } from '../../apps';
 import { call, randomLong, UPLOAD_ENDPOINTS } from '../eitaa/client';
 import type { EitaaSession } from '../eitaa/session';
 import { sentIds, storedMedia } from './transform';
+import { docMedia, docVariants, zipOne } from './docs';
 
 const API_HOST = 'https://hasan.eitaa.ir/eitaa/';
 
@@ -126,12 +127,56 @@ async function tryOnce(app: MonshiApp, s: EitaaSession, v: Variant, host: string
  * mode 'hosts' (round 1): the host/flag variants in order until one works. mode 'sizes' (default, round 2): every size
  * variant. Test messages that went out are deleted.
  */
-export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: 'hosts' | 'sizes' = 'sizes'): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
+export const DEBUG_HTML = new TextEncoder().encode('<!doctype html><html><head><meta charset="utf-8"><title>test</title></head><body><p>سلام mirror_debug</p></body></html>\n');
+
+/**
+ * html mode: a tiny HTML file to Saved Messages as a document, every way of docVariants (MIME, name, force_file,
+ * .htm, zipped), each a fresh upload on one upload host; every answer is reported, the test messages deleted.
+ */
+async function runHtmlDebug(app: MonshiApp, s: EitaaSession, host: string): Promise<{ results: VariantResult[]; sent: number[] }> {
+  const results: VariantResult[] = [];
+  const sent: number[] = [];
+  const tag = host.replace(/^https:\/\//, '').replace(/\/.*$/, '') + ' ';
+  for (const v of docVariants('test.html', 'text/html')) {
+    const name = 'H: ' + v.label + ' · ' + v.name + (v.force ? '' : ' · no force_file');
+    if (app.apps.budget.remaining() < 5) {
+      results.push({ name, ok: false, detail: 'skipped (out of this request\'s call budget)' });
+      continue;
+    }
+    const data = v.zip ? zipOne('test.html', DEBUG_HTML) : DEBUG_HTML;
+    const fileId = randomLong();
+    let step = 'saveFilePart';
+    try {
+      const part = await call(app, s, 'upload.saveFilePart', { file_id: fileId, file_part: 0, bytes: data, flags: 3, peer: { _: 'peerUser', user_id: s.me.id }, totalFileSize: data.length }, host);
+      if (!(part === true || part?._ === 'boolTrue')) {
+        results.push({ name, ok: false, detail: tag + 'saveFilePart → ' + short(part) });
+        continue;
+      }
+      step = 'sendMedia';
+      const rid = randomLong();
+      const file = { _: 'inputFile', id: fileId, parts: 1, name: v.name, md5_checksum: '' };
+      const r = await call(app, s, 'messages.sendMedia', { flags: 0, peer: { _: 'inputPeerSelf' }, media: docMedia(v, file), message: '', random_id: rid }, host);
+      const id = sentIds(r, [rid])[0] ?? undefined;
+      if (id) sent.push(id);
+      results.push({ name, ok: true, detail: tag + 'sendMedia → ' + short(r) + (id ? ' (id ' + id + ')' : '') });
+    } catch (err) {
+      results.push({ name, ok: false, detail: tag + step + ' ✗ ' + short(err) });
+    }
+  }
+  return { results, sent };
+}
+
+export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: 'hosts' | 'sizes' | 'html' = 'sizes'): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
   // one upload host for the whole run, so «same host» really is the same host
   const host = UPLOAD_ENDPOINTS[Math.floor(Math.random() * UPLOAD_ENDPOINTS.length)];
   const results: VariantResult[] = [];
   let deleted: boolean | undefined;
   const sent: number[] = [];
+  if (mode === 'html') {
+    const h = await runHtmlDebug(app, s, host);
+    if (h.sent.length) deleted = await call(app, s, 'messages.deleteMessages', { flags: 1, id: h.sent }).then(() => true, () => false);
+    return { host, results: h.results, deleted };
+  }
   for (const v of mode === 'hosts' ? VARIANTS : SIZE_VARIANTS) {
     const need = (v.part && v.bytes ? Math.ceil(v.bytes / v.part) : 1) + 3;
     if (app.apps.budget.remaining() < need + 2) {

@@ -13,6 +13,7 @@ import { Markup } from '../../lib/markup';
 import { call, EitaaError, randomLong, uploadEndpoint } from '../eitaa/client';
 import { loadSession, type EitaaSession } from '../eitaa/session';
 import { eitaaPeer, K_FLOOD, loadMirrorConfig, type MirrorConfig } from './config';
+import { docMedia, docVariants, extOf, zipOne } from './docs';
 import { MirrorDb, type MirrorRow } from './db';
 import {
   applyUsernameMap, fileName, inputFile, isBigFile, mirrorEntities, partCount, partSize, postLink, sentIds,
@@ -84,7 +85,9 @@ export interface MirrorOpts {
 /** One bounded pass over the due mirror work. Never throws for a single bad post. */
 export async function processMirror(app: MonshiApp, opts: MirrorOpts = {}): Promise<void> {
   const cfg = await loadMirrorConfig(app);
-  if (!cfg.active) return;
+  // files the owner sends to Saved Messages (/eitaa on a document) need no channel setup; flag = something is queued
+  const savedOnly = !cfg.active;
+  if (savedOnly && (await app.ctx.getState(K_SAVED_PENDING)) !== '1') return;
   const now = app.apps.now().getTime();
   if (Number((await app.ctx.getState(K_FLOOD)) ?? 0) > now) return;
   const reserve = opts.reserve ?? 0;
@@ -92,12 +95,14 @@ export async function processMirror(app: MonshiApp, opts: MirrorOpts = {}): Prom
   const s = await loadSession(app);
   if (!s) return;
   const run: Run = { app, s, cfg, db: new MirrorDb(app.raw), reserve, deadline: Date.now() + (opts.sliceMs ?? SLICE_MS), started: Date.now() };
-  const rows = await run.db.due(now);
+  const rows = (await run.db.due(now)).filter((r) => !savedOnly || r.kind === 'saved');
+  if (savedOnly && !rows.length) await app.ctx.setState(K_SAVED_PENDING, '0');
   const groups = new Set<string>();
   for (const row of rows) {
     if (left(run) < FINISH_UNITS + 3 || timeUp(run)) break;
     try {
-      if (row.kind === 'edit') await processEdit(run, row);
+      if (row.kind === 'saved') await processSaved(run, row);
+      else if (row.kind === 'edit') await processEdit(run, row);
       else if (row.media_group_id) {
         if (groups.has(row.media_group_id)) continue;
         groups.add(row.media_group_id);
@@ -145,7 +150,14 @@ async function fetchTelegramFile(run: Run, path: string): Promise<Uint8Array> {
  * Uploads (the rest of) a post's file to Eitaa. 'paused' = out of budget or time for now (progress is in `prog`);
  * 'too_big' = Telegram won't hand it to the bot. Otherwise the InputFile of the finished upload.
  */
-async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<Record<string, unknown> | 'paused' | 'too_big'> {
+interface UploadOpts {
+  /** file name in the InputFile (default: the post's) */
+  name?: string;
+  /** turns the downloaded bytes into what is uploaded (e.g. zipped); must give the same result every time */
+  prep?: (bytes: Uint8Array) => Uint8Array;
+}
+
+async function uploadFile(run: Run, p: MirrorPayload, prog: Progress, opts: UploadOpts = {}): Promise<Record<string, unknown> | 'paused' | 'too_big'> {
   const u: Upload = (prog.upload ??= { file_id: randomLong(), done: 0 });
   if (!u.path) {
     let f;
@@ -163,6 +175,7 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<R
   let bytes: Uint8Array;
   try {
     bytes = await download(run, u.path);
+    if (opts.prep) bytes = opts.prep(bytes);
   } catch (err) {
     delete u.path; // the link may have expired (Telegram keeps it ≥ 1 h): ask for a new one next time
     throw err;
@@ -189,7 +202,7 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress): Promise<R
     if (!(r === true || r?._ === 'boolTrue')) throw new EitaaError('upload part ' + u.done + ' refused: ' + (r?._ ?? r));
     u.done += 1;
   }
-  return inputFile(u.file_id, bytes.length, fileName(p));
+  return inputFile(u.file_id, bytes.length, opts.name ?? fileName(p));
 }
 
 // ─── sending ────────────────────────────────────────────────────────────────
@@ -496,6 +509,82 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
   }
 }
 
+// ─── a file the owner sends to Saved Messages ───────────────────────────────
+
+export const K_SAVED_PENDING = 'mirror_saved_pending';
+const K_DOC_OK = (ext: string) => 'saved_doc_ok:' + (ext || '-');
+
+interface SavedProgress extends Progress { variant?: number; tried?: string[]; relost?: boolean }
+
+/**
+ * /eitaa on a document: the file goes to the account's own Saved Messages as a document, original name kept. Eitaa
+ * refuses some types lately, so the ways in docVariants are tried in order (the one that last worked for this
+ * extension first); each try is a fresh upload. Resumable like a post (big files take several ticks).
+ */
+async function processSaved(run: Run, row: MirrorRow): Promise<void> {
+  const { db } = run;
+  if (!(await db.claim(row.id, nowMs(run), LEASE_MS))) return;
+  const p: MirrorPayload = JSON.parse(row.payload);
+  const prog = parseProgress(row.progress) as SavedProgress;
+  const name = fileName(p);
+  const ext = extOf(name);
+  const all = docVariants(name, p.file?.mime_type);
+  const best = await run.app.ctx.getState(K_DOC_OK(ext));
+  const variants = best ? [...all.filter((v) => v.label === best), ...all.filter((v) => v.label !== best)] : all;
+  prog.variant ??= 0;
+  prog.tried ??= [];
+  try {
+    while (prog.variant < variants.length) {
+      const v = variants[prog.variant];
+      if (!prog.file) {
+        const r = await uploadFile(run, p, prog, { name: v.name, prep: v.zip ? (b) => zipOne(name, b) : undefined });
+        if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
+        if (r === 'too_big') {
+          await db.save(row.id, { status: 'skipped', error: 'too_big', lease_until: 0 }, nowMs(run));
+          return void (await tellOwner(run, '⚠️ فایل «' + name + '» بیشتر از ۲۰ مگابایت است و ربات تلگرام نمی‌تواند دانلودش کند.'));
+        }
+        prog.file = r;
+      }
+      const host = uploadEndpoint(String(prog.file.id));
+      console.log('📨 [Mirror] saved doc «' + name + '» as ' + v.label + ' → ' + hostOf(host) + ' file ' + prog.file.id);
+      try {
+        const rid = randomLong();
+        const res = await call(run.app, run.s, 'messages.sendMedia', { flags: 0, peer: SELF, media: docMedia(v, prog.file), message: '', random_id: rid }, host);
+        const id = sentIds(res, [rid])[0];
+        await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify([id]), progress: JSON.stringify({ variant: prog.variant, tried: prog.tried }), lease_until: 0, error: null }, nowMs(run));
+        await run.app.ctx.setState(K_DOC_OK(ext), v.label);
+        await tellOwner(run, '✅ فایل «' + v.name + '» در Saved Messages ایتا ذخیره شد' + (v.zip ? ' (زیپ‌شده)' : '') + '.' +
+          (prog.tried.length ? '\nروش موفق: ' + v.label + '\nرد شده‌ها:\n' + prog.tried.map((x) => '• ' + x).join('\n') : ''));
+        return;
+      } catch (err) {
+        const reason = errText(err);
+        if (/FLOOD_WAIT/.test(reason)) throw err;
+        if (!/^[A-Z][A-Z0-9_]{3,}/.test(reason) || /^HTTP/.test(reason)) throw err; // network trouble: retry later, same way
+        // a refusal: never this upload again; the same way once more if the parts were only lost, else the next way
+        const path = prog.upload?.path;
+        delete prog.file;
+        delete prog.upload;
+        if (path) prog.upload = { file_id: randomLong(), done: 0, path };
+        console.warn('⚠️ [Mirror] saved doc «' + name + '» as ' + v.label + ' refused: ' + reason);
+        if (PARTS_LOST.test(reason) && !/MEDIA_EMPTY/.test(reason) && !prog.relost) {
+          prog.relost = true;
+        } else {
+          prog.tried.push(v.label + ': ' + reason.slice(0, 80));
+          prog.variant += 1;
+          prog.relost = false;
+        }
+        if (left(run) < partCount(p.file?.file_size ?? 0) + FINISH_UNITS || timeUp(run)) {
+          return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
+        }
+      }
+    }
+    await db.save(row.id, { status: 'failed', error: 'all ways refused', progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run));
+    await tellOwner(run, '❌ ایتا فایل «' + name + '» را به هیچ روشی قبول نکرد:\n' + prog.tried.map((x) => '• ' + x).join('\n'));
+  } catch (err) {
+    await failed(run, row, prog, p, err);
+  }
+}
+
 // ─── edits ──────────────────────────────────────────────────────────────────
 
 async function processEdit(run: Run, row: MirrorRow): Promise<void> {
@@ -589,7 +678,9 @@ async function failed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload
   console.error('❌ [Mirror] ' + row.kind + ' ' + row.tg_message_id + ' attempt ' + attempts + ': ' + reason);
   if ((PERMANENT.test(reason) && !staleCopy) || attempts >= MAX_ATTEMPTS) {
     await run.db.save(row.id, { status: 'failed', attempts, error: reason, progress: JSON.stringify(prog), lease_until: 0 }, now);
-    await tellOwner(run, '❌ ' + (row.kind === 'edit' ? 'ویرایش' : 'انتشار') + ' این پست در ایتا ناموفق بود.\nعلت: ' + reason + '\n' + hint(reason) + '\n' + postLink(p));
+    await tellOwner(run, row.kind === 'saved'
+      ? '❌ فرستادن فایل «' + fileName(p) + '» به Saved Messages ایتا ناموفق بود.\nعلت: ' + reason
+      : '❌ ' + (row.kind === 'edit' ? 'ویرایش' : 'انتشار') + ' این پست در ایتا ناموفق بود.\nعلت: ' + reason + '\n' + hint(reason) + '\n' + postLink(p));
     return true;
   }
   await run.db.save(row.id, { attempts, error: reason, progress: JSON.stringify(prog), next_at: now + backoff(attempts), lease_until: 0 }, now);

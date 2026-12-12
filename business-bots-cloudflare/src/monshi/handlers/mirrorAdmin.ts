@@ -252,8 +252,10 @@ export async function cmdMirrorLast(ctx: MonshiCtx): Promise<void> {
 export async function cmdMirrorDebug(ctx: MonshiCtx): Promise<void> {
   const s = await loadSession(ctx.app);
   if (!s) return void (await ctx.reply('❌ اول اکانت ایتا را وصل کنید: /eitaa'));
-  await ctx.reply('🧪 آزمایش ارسال عکس به Saved Messages ایتای خودتان (عمومی نیست)…');
-  const r = await runMirrorDebug(ctx.app, s, commandArgs(ctx)[0] === 'hosts' ? 'hosts' : 'sizes');
+  const arg = commandArgs(ctx)[0];
+  const mode = arg === 'hosts' || arg === 'html' ? arg : 'sizes';
+  await ctx.reply('🧪 آزمایش ارسال ' + (mode === 'html' ? 'فایل HTML' : 'عکس') + ' به Saved Messages ایتای خودتان (عمومی نیست)…');
+  const r = await runMirrorDebug(ctx.app, s, mode);
   const ok = r.results.find((x) => x.ok);
   await ctx.reply(
     '🧪 نتیجه‌ی آزمایش آپلود ایتا (upload host: ' + r.host.replace(/^https:\/\//, '').replace(/\/.*$/, '') + ')\n\n' +

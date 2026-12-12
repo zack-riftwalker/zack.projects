@@ -4,6 +4,23 @@ import { resetCursor } from '../eitaa/poll';
 import { clearSession, loadSession, LOGIN_KEY, saveSession, type EitaaSession } from '../eitaa/session';
 import type { MonshiCtx } from '../types';
 import { commandArgs } from './common';
+import { MirrorDb } from '../mirror/db';
+import { extractPost, TG_DOWNLOAD_LIMIT } from '../mirror/transform';
+import { K_SAVED_PENDING } from '../mirror/worker';
+
+/** Queues the owner's document for the Eitaa Saved Messages; the mirror worker sends it (seconds to a minute). */
+async function queueSavedDoc(ctx: MonshiCtx, m: any): Promise<void> {
+  const app = ctx.app;
+  if (!(await loadSession(app))) return void (await ctx.reply('❌ اول اکانت ایتا را وصل کنید: /eitaa_login'));
+  const doc = m.document;
+  if ((doc.file_size ?? 0) > TG_DOWNLOAD_LIMIT) return void (await ctx.reply('⚠️ فایل بیشتر از ۲۰ مگابایت است و ربات تلگرام نمی‌تواند دانلودش کند.'));
+  const p = extractPost({ ...m, chat: { id: m.chat.id }, caption: undefined, caption_entities: undefined });
+  p.text = '';
+  const queued = await new MirrorDb(app.raw).enqueue('saved', m.chat.id, m.message_id, 0, null, JSON.stringify(p), app.apps.now().getTime());
+  if (!queued) return void (await ctx.reply('این فایل قبلاً فرستاده شده یا در صف است.'));
+  await app.ctx.setState(K_SAVED_PENDING, '1');
+  await ctx.reply('⏳ فایل «' + (doc.file_name ?? 'بی‌نام') + '» در صف ارسال به Saved Messages ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).');
+}
 
 const HELP =
   'اتصال منشی به ایتا:\n' +
@@ -20,6 +37,9 @@ export function normalizePhone(raw: string): string | null {
 }
 
 export async function cmdEitaa(ctx: MonshiCtx): Promise<void> {
+  // a document with the caption /eitaa, or /eitaa as a reply to one: send that file to the Eitaa Saved Messages
+  const docMsg: any = ctx.message?.document ? ctx.message : (ctx.message?.reply_to_message as any)?.document ? ctx.message!.reply_to_message : null;
+  if (docMsg) return queueSavedDoc(ctx, docMsg);
   const s = await loadSession(ctx.app);
   await ctx.reply((s ? `✅ ایتا وصل است: ${s.me.name} (${s.me.id})\n\n` : '❌ ایتا وصل نیست.\n\n') + HELP);
 }

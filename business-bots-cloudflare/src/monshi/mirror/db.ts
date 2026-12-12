@@ -3,7 +3,7 @@ import type { Db } from '../../lib/budget';
 
 export interface MirrorRow {
   id: number;
-  kind: 'post' | 'edit';
+  kind: 'post' | 'edit' | 'saved';
   tg_chat_id: number;
   tg_message_id: number;
   edit_date: number;
@@ -26,7 +26,7 @@ export class MirrorDb {
   constructor(private db: Db) {}
 
   /** Idempotent (Telegram retries webhooks): false = this post/edit is already queued. */
-  async enqueue(kind: 'post' | 'edit', chatId: number, msgId: number, editDate: number, groupId: string | null, payload: string, now: number): Promise<boolean> {
+  async enqueue(kind: 'post' | 'edit' | 'saved', chatId: number, msgId: number, editDate: number, groupId: string | null, payload: string, now: number): Promise<boolean> {
     const r = await this.db.prepare(
       'INSERT OR IGNORE INTO mirror_posts (kind, tg_chat_id, tg_message_id, edit_date, media_group_id, payload, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, \'pending\', ?, ?)',
     ).bind(kind, chatId, msgId, editDate, groupId, payload, now, now).run();
@@ -154,7 +154,7 @@ export class MirrorDb {
   }
 
   async counts(): Promise<Record<string, number>> {
-    const rows = (await this.db.prepare('SELECT status, COUNT(*) AS n FROM mirror_posts GROUP BY status').all<{ status: string; n: number }>()).results;
+    const rows = (await this.db.prepare("SELECT status, COUNT(*) AS n FROM mirror_posts WHERE kind <> 'saved' GROUP BY status").all<{ status: string; n: number }>()).results;
     return Object.fromEntries(rows.map((r) => [r.status, r.n]));
   }
 }

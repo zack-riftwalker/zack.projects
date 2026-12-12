@@ -1087,3 +1087,153 @@ describe('mirror: media staged in Saved Messages, then forwarded', () => {
     expect(decodeCall(e.calls[0]).peer).toMatchObject({ _: 'inputPeerChannel' });
   });
 });
+
+// ─── documents to Saved Messages (/eitaa on a document) and /mirror_debug html ─
+
+import { crc32, docVariants, zipOne } from '../../src/monshi/mirror/docs';
+
+let docMid = 50_000;
+/** The owner sends a document with the caption /eitaa (a caption command). */
+function docWithCaption(fileId: string, fileName: string, mime: string, size = 1000) {
+  return {
+    update_id: uid++,
+    message: {
+      message_id: docMid++, date: 1700000000, chat: { id: OWNER.id, type: 'private', first_name: 'Owner' }, from: { id: OWNER.id, is_bot: false, first_name: 'Owner' },
+      document: { file_id: fileId, file_unique_id: 'u' + fileId, file_name: fileName, mime_type: mime, file_size: size },
+      caption: '/eitaa', caption_entities: [{ type: 'bot_command', offset: 0, length: 6 }],
+    },
+  };
+}
+
+describe('documents: variants and zip', () => {
+  it('lists the ways for .html (stated MIME first, zipped last) and drops duplicates', () => {
+    expect(docVariants('page.html', 'text/html').map((v) => [v.mime, v.name, v.force, !!v.zip])).toEqual([
+      ['text/html', 'page.html', true, false],
+      ['application/octet-stream', 'page.html', true, false],
+      ['text/plain', 'page.html', true, false],
+      ['text/html', 'page.html', false, false],
+      ['text/html', 'page.htm', true, false],
+      ['application/zip', 'page.zip', true, true],
+    ]);
+    // .txt: «text/plain» is already the stated type, so it isn't tried twice
+    expect(docVariants('a.txt').map((v) => [v.mime, v.force, !!v.zip])).toEqual([
+      ['text/plain', true, false], ['application/octet-stream', true, false], ['text/plain', false, false], ['application/zip', true, true],
+    ]);
+    expect(docVariants('x.zip').some((v) => v.zip)).toBe(false);
+  });
+
+  it('crc32 and a one-file stored zip', () => {
+    expect(crc32(new TextEncoder().encode('123456789'))).toBe(0xcbf43926);
+    const data = new TextEncoder().encode('<html>سلام</html>');
+    const z = zipOne('صفحه.html', data);
+    const v = new DataView(z.buffer);
+    expect(v.getUint32(0, true)).toBe(0x04034b50);
+    expect(v.getUint32(z.length - 22, true)).toBe(0x06054b50);
+    expect(v.getUint32(14, true)).toBe(crc32(data));
+    const nameLen = v.getUint16(26, true);
+    expect(new TextDecoder().decode(z.subarray(30, 30 + nameLen))).toBe('صفحه.html');
+    expect(new TextDecoder().decode(z.subarray(30 + nameLen, 30 + nameLen + data.length))).toBe('<html>سلام</html>');
+  });
+});
+
+describe('documents to the Eitaa Saved Messages', () => {
+  it('a document with the caption /eitaa is queued and sent to Saved Messages as a file with its name — no channel setup needed', async () => {
+    const { t, e } = await setup({ configured: false });
+    await t.send('monshi', docWithCaption('H1', 'صفحه.html', 'text/html'));
+    expect(ownerTexts(t).at(-1)).toContain('در صف ارسال به Saved Messages');
+    expect(rows(t)[0]).toMatchObject({ kind: 'saved', status: 'pending', tg_chat_id: OWNER.id });
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 333));
+    await work(t);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia']);
+    const part = decodeCall(e.calls[0]);
+    expect(part.peer).toMatchObject({ _: 'peerUser', user_id: '69152770' });
+    expect(e.calls[1].url).toBe(e.calls[0].url);
+    const send = decodeCall(e.calls[1]);
+    expect(send.peer).toEqual({ _: 'inputPeerSelf' });
+    expect(send.media).toMatchObject({ _: 'inputMediaUploadedDocument', flags: 16, mime_type: 'text/html', attributes: [{ _: 'documentAttributeFilename', file_name: 'صفحه.html' }] });
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[333]' });
+    expect(ownerTexts(t).at(-1)).toContain('✅ فایل «صفحه.html» در Saved Messages ایتا ذخیره شد');
+    // the queue flag is cleared once nothing is left
+    await work(t, Date.now() + 1000);
+    expect(one(t.monshiDb, "SELECT value FROM app_state WHERE key = 'mirror_saved_pending'").value).toBe('0');
+  });
+
+  it('a refused type falls through to the next way (fresh upload each), remembers what worked for that extension', async () => {
+    const { t, e } = await setup({ configured: false });
+    await t.send('monshi', docWithCaption('H2', 'a.html', 'text/html'));
+    e.respond('upload.saveFilePart', OK, OK);
+    e.respond('messages.sendMedia', { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_INVALID' }, sentReply(e, 5));
+    await work(t);
+    const sends = e.calls.filter((c) => c.method === 'messages.sendMedia').map(decodeCall);
+    expect(sends.map((x) => x.media.mime_type)).toEqual(['text/html', 'application/octet-stream']);
+    const parts = e.calls.filter((c) => c.method === 'upload.saveFilePart').map(decodeCall);
+    expect(parts[0].file_id).not.toBe(parts[1].file_id);
+    expect(t.tg.of('getFile')).toHaveLength(1);
+    const last = ownerTexts(t).at(-1)!;
+    expect(last).toContain('روش موفق: application/octet-stream');
+    expect(last).toContain('text/html: MEDIA_INVALID');
+    // the next .html starts with the way that worked
+    e.calls.length = 0;
+    await t.send('monshi', docWithCaption('H3', 'b.html', 'text/html'));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 6));
+    await work(t, Date.now() + 1000);
+    expect(decodeCall(e.calls.find((c) => c.method === 'messages.sendMedia')!).media.mime_type).toBe('application/octet-stream');
+  });
+
+  it('the zipped way uploads a real zip; when every way is refused the owner gets the list', async () => {
+    const { t, e } = await setup({ configured: false });
+    await t.send('monshi', docWithCaption('H4', 'c.html', 'text/html'));
+    const n = docVariants('c.html', 'text/html').length;
+    e.respond('upload.saveFilePart', ...Array.from({ length: n }, () => OK));
+    e.respond('messages.sendMedia', ...Array.from({ length: n }, () => ({ _: 'rpc_error', error_code: 400, error_message: 'FILE_TYPE_REFUSED' })));
+    await work(t);
+    const parts = e.calls.filter((c) => c.method === 'upload.saveFilePart').map(decodeCall);
+    expect(parts).toHaveLength(n);
+    const zip = Buffer.from(parts.at(-1).bytes);
+    expect(zip.readUInt32LE(0)).toBe(0x04034b50);
+    expect(rows(t)[0].status).toBe('failed');
+    const last = ownerTexts(t).at(-1)!;
+    expect(last).toContain('به هیچ روشی قبول نکرد');
+    expect(last.split('• ')).toHaveLength(n + 1);
+  });
+
+  it('/eitaa as a reply to a document works too; plain /eitaa still shows the connection', async () => {
+    const { t } = await setup({ configured: false });
+    const u = textUpdate(OWNER, '/eitaa');
+    u.message.reply_to_message = { message_id: 777, date: 1, chat: { id: OWNER.id, type: 'private' }, document: { file_id: 'R1', file_unique_id: 'r1', file_name: 'r.pdf', mime_type: 'application/pdf', file_size: 10 } };
+    await t.send('monshi', u);
+    expect(rows(t)[0]).toMatchObject({ kind: 'saved', tg_message_id: 777 });
+    await t.send('monshi', u);
+    expect(ownerTexts(t).at(-1)).toContain('قبلاً');
+    await t.send('monshi', textUpdate(OWNER, '/eitaa'));
+    expect(ownerTexts(t).at(-1)).toContain('ایتا وصل است');
+  });
+
+  it('a document over 20 MB is refused right away', async () => {
+    const { t } = await setup({ configured: false });
+    await t.send('monshi', docWithCaption('B', 'big.zip', 'application/zip', 25 * 1024 * 1024));
+    expect(ownerTexts(t).at(-1)).toContain('۲۰ مگابایت');
+    expect(rows(t)).toHaveLength(0);
+  });
+
+  it('/mirror_debug html tries every way for an HTML file, reports each and deletes the successful test messages', async () => {
+    const { t, e } = await setup({ configured: false });
+    const n = docVariants('test.html', 'text/html').length;
+    e.respond('upload.saveFilePart', ...Array.from({ length: n }, () => OK));
+    const refused = { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_INVALID' };
+    e.respond('messages.sendMedia', refused, sentReply(e, 41), refused, refused, sentReply(e, 42), sentReply(e, 43));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug html'));
+    const sends = e.calls.filter((c) => c.method === 'messages.sendMedia').map(decodeCall);
+    expect(sends.map((x) => x.media.mime_type)).toEqual(['text/html', 'application/octet-stream', 'text/plain', 'text/html', 'text/html', 'application/zip']);
+    expect(sends.every((x) => x.peer._ === 'inputPeerSelf')).toBe(true);
+    expect(decodeCall(e.calls.at(-1)!).id).toEqual([41, 42, 43]);
+    const report = ownerTexts(t).at(-1)!;
+    expect(report).toContain('❌ H: text/html · test.html');
+    expect(report).toContain('✅ H: application/octet-stream');
+    expect(report).toContain('test.htm');
+    expect(report).toContain('پاک شد');
+  });
+});
