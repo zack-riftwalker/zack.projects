@@ -188,6 +188,8 @@ export function fileName(p: MirrorPayload): string {
  */
 export const isHtmlName = (name: string): boolean => /\.html?$/i.test(name.trim());
 export const HTML_UPLOAD_NAME = 'file.txt';
+/** Told to the owner with an .html sent to Eitaa: it may open as source text (Eitaa stores it as text/plain). */
+export const HTML_OPEN_HINT = 'اگر به‌صورت کد باز شد: در ایتا «ذخیره در دانلودها» را بزنید، در فایل‌منیجر اسمش را به .html تغییر دهید و باز کنید.';
 export const isHtmlDoc = (p: MirrorPayload): boolean => p.type === 'document' && isHtmlName(fileName(p));
 
 /** The InputFile of a finished upload: big files (> 10 MB) have no md5 and use inputFileBig. */

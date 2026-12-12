@@ -17,7 +17,7 @@ import { docMedia, docVariants, extOf, zipOne } from './docs';
 import { MirrorDb, type MirrorRow } from './db';
 import {
   applyUsernameMap, fileName, inputFile, isBigFile, md5Hex, mirrorEntities, partCount, partSize, postLink, sentIds,
-  storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, isHtmlDoc, HTML_UPLOAD_NAME, type MirrorPayload,
+  storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, isHtmlDoc, HTML_OPEN_HINT, HTML_UPLOAD_NAME, type MirrorPayload,
 } from './transform';
 
 /** Album items arrive as separate updates: wait this long after the newest one before sending the album. */
@@ -564,7 +564,7 @@ async function processSaved(run: Run, row: MirrorRow): Promise<void> {
         const changed = v.zip
           ? '\n📦 ایتا خود فایل را قبول نکرد؛ زیپ‌شده‌ی آن فرستاده شد (بعد از باز کردن زیپ همان فایل است).'
           : v.name !== name ? '\n✏️ ایتا نام «' + name + '» را قبول نکرد؛ با نام «' + v.name + '» فرستاده شد (محتوا همان است؛ برای باز کردن، پسوند را به حالت اول برگردانید).' : '';
-        await tellOwner(run, '✅ فایل «' + v.name + '» در Saved Messages ایتا ذخیره شد.' + changed +
+        await tellOwner(run, '✅ فایل «' + v.name + '» در Saved Messages ایتا ذخیره شد.' + changed + (v.noAttr ? '\nℹ️ ' + HTML_OPEN_HINT : '') +
           (prog.tried.length ? '\nروش موفق: ' + v.label + '\nرد شده‌ها:\n' + prog.tried.map((x) => '• ' + x).join('\n') : ''));
         return;
       } catch (err) {

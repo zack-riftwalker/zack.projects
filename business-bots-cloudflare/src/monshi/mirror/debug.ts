@@ -211,6 +211,33 @@ export const HTML2_TESTS: DocTest[] = [
   h('H15: test.html text/plain', 'test.html', 'text/plain'),
 ];
 
+/**
+ * Round 5 (html3): H4 (inputFile.name file.txt, no filename attribute, text/html) is accepted, but Eitaa serves it as
+ * text/plain (Chrome shows the source). Only inputFile.name varies here — no extension, or one that isn't .txt —
+ * to see which one Eitaa stores as text/html. No name contains «html» (refused) and no script/image types.
+ */
+const h3 = (name: string, upName: string, mime = 'text/html'): DocTest => h(name, upName, mime, { upName, attr: null });
+export const HTML3_TESTS: DocTest[] = [
+  h3('X0: inputFile.name file.txt (today\'s way, control)', 'file.txt'),
+  h3('X1: inputFile.name file (no extension)', 'file'),
+  h3('X2: inputFile.name index', 'index'),
+  h3('X3: inputFile.name file.bin', 'file.bin'),
+  h3('X4: inputFile.name file.dat', 'file.dat'),
+  h3('X5: inputFile.name file.xml, text/html', 'file.xml'),
+];
+
+/** What Eitaa stored for a sent document: mime_type and any file name, from the sendMedia updates. */
+export function storedDocInfo(r: any): string {
+  const updates: any[] = r?.updates ?? (r?.update ? [r.update] : []);
+  for (const u of updates) {
+    const d = u?.message?.media?.document;
+    if (d?._ !== 'document') continue;
+    const fname = (d.attributes ?? []).find((a: any) => a?._ === 'documentAttributeFilename')?.file_name;
+    return 'stored mime=' + (d.mime_type ?? '?') + ', name=' + (fname === undefined ? '(none)' : JSON.stringify(fname)) + ', size=' + (d.size ?? '?');
+  }
+  return 'stored document not in the answer';
+}
+
 function docBytes(d: DocData): Uint8Array {
   switch (d) {
     case 'txt': return new TextEncoder().encode('سلام — mirror_debug test file\n');
@@ -250,7 +277,7 @@ async function runDocDebug(app: MonshiApp, s: EitaaSession, host: string, tests:
       const r = await call(app, s, 'messages.sendMedia', { flags: 0, peer: { _: 'inputPeerSelf' }, media, message: '', random_id: rid }, host);
       const id = sentIds(r, [rid])[0] ?? undefined;
       if (id) sent.push(id);
-      results.push({ name: t.name, ok: true, detail: tag + 'sendMedia → ' + short(r) + (id ? ' (id ' + id + ')' : '') });
+      results.push({ name: t.name, ok: true, detail: tag + 'sendMedia → ' + short(r) + (id ? ' (id ' + id + ')' : '') + '; ' + storedDocInfo(r) });
     } catch (err) {
       results.push({ name: t.name, ok: false, detail: tag + step + ' ✗ ' + short(err) });
     }
@@ -258,7 +285,7 @@ async function runDocDebug(app: MonshiApp, s: EitaaSession, host: string, tests:
   return { results, sent };
 }
 
-export type DebugMode = 'hosts' | 'sizes' | 'doc' | 'html2';
+export type DebugMode = 'hosts' | 'sizes' | 'doc' | 'html2' | 'html3';
 
 export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: DebugMode = 'sizes'): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
   // one upload host for the whole run, so «same host» really is the same host
@@ -266,9 +293,9 @@ export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: Debu
   const results: VariantResult[] = [];
   let deleted: boolean | undefined;
   const sent: number[] = [];
-  if (mode === 'html2') {
+  if (mode === 'html2' || mode === 'html3') {
     // the accepted ones stay in Saved Messages: the owner checks which of them opens/downloads as a real .html
-    const h = await runDocDebug(app, s, host, HTML2_TESTS);
+    const h = await runDocDebug(app, s, host, mode === 'html2' ? HTML2_TESTS : HTML3_TESTS);
     return { host, results: h.results };
   }
   if (mode === 'doc') {

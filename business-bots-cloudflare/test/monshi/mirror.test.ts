@@ -1097,7 +1097,7 @@ describe('mirror: media staged in Saved Messages, then forwarded', () => {
 // ─── documents to Saved Messages (/eitaa on a document) and /mirror_debug html ─
 
 import { crc32, docMedia, docVariants, zipOne } from '../../src/monshi/mirror/docs';
-import { DOC_TESTS, HTML2_TESTS } from '../../src/monshi/mirror/debug';
+import { DOC_TESTS, HTML2_TESTS, HTML3_TESTS, storedDocInfo } from '../../src/monshi/mirror/debug';
 import { createHash } from 'node:crypto';
 
 let docMid = 50_000;
@@ -1290,6 +1290,47 @@ describe('documents to the Eitaa Saved Messages', () => {
     expect(report).toContain('✅ H1');
     expect(report).toContain('❌ H2');
     expect(report).toContain('Saved Messages ایتا مانده‌اند');
+  });
+
+  it('/mirror_debug html3: only inputFile.name varies (no filename attribute, text/html); reports what Eitaa stored; keeps them', async () => {
+    const { t, e } = await setup({ configured: false });
+    const n = HTML3_TESTS.length;
+    e.respond('upload.saveFilePart', ...Array.from({ length: n }, () => OK));
+    const stored = (mime: string) => () => {
+      const r: any = sentReply(e, 300)();
+      const document = { _: 'document', flags: 0, id: '9', access_hash: '9', file_reference: new Uint8Array(0), date: 1, mime_type: mime, size: 140, dc_id: 1, attributes: [] };
+      const message = { _: 'message', flags: 2 | (1 << 9), id: 300, peer_id: { _: 'peerUser', user_id: '69152770' }, date: 1, message: '', media: { _: 'messageMediaDocument', flags: 1, document } };
+      r.updates.push({ _: 'updateNewMessage', message, pts: 1, pts_count: 1 });
+      return r;
+    };
+    e.respond('messages.sendMedia', stored('text/plain'), stored('text/html'), ...Array.from({ length: n - 2 }, () => ({ _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY16' })));
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug html3'));
+    const sends = e.calls.filter((c) => c.method === 'messages.sendMedia').map(decodeCall);
+    expect(sends.map((x) => x.media.file.name)).toEqual(['file.txt', 'file', 'index', 'file.bin', 'file.dat', 'file.xml']);
+    expect(sends.every((x) => x.media.mime_type === 'text/html' && x.media.attributes.length === 0)).toBe(true);
+    expect(sends.some((x) => /html/i.test(x.media.file.name))).toBe(false);
+    expect(e.calls.some((c) => c.method === 'messages.deleteMessages')).toBe(false);
+    const report = ownerTexts(t).at(-1)!;
+    expect(report).toContain('✅ X0');
+    expect(report).toContain('stored mime=text/plain, name=(none)');
+    expect(report).toContain('stored mime=text/html');
+    expect(report).toContain('❌ X2');
+    expect(report).toContain('به‌صورت صفحه (نه کد)');
+    expect(storedDocInfo({ _: 'updateShortSentMessage', id: 1 })).toBe('stored document not in the answer');
+    expect(storedDocInfo({ _: 'updates', updates: [{ message: { media: { document: { _: 'document', mime_type: 'a/b', attributes: [{ _: 'documentAttributeFilename', file_name: 'x' }] } } } }] })).toContain('name="x"');
+  });
+
+  it('/eitaa with an .html: the queue reply and the done notice tell how to open it if it shows as code', async () => {
+    const { t, e } = await setup({ configured: false });
+    await t.send('monshi', docWithCaption('HH', 'page.html', 'text/html'));
+    expect(ownerTexts(t).at(-1)).toContain('ذخیره در دانلودها');
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 44));
+    await work(t);
+    expect(ownerTexts(t).at(-1)).toContain('اسمش را به .html تغییر دهید');
+    const { t: t2 } = await setup({ configured: false });
+    await t2.send('monshi', docWithCaption('PP', 'x.pdf', 'application/pdf'));
+    expect(ownerTexts(t2).at(-1)).not.toContain('ذخیره در دانلودها');
   });
 
   it('a document upload (saved or mirrored) carries the real md5; a photo keeps ""', async () => {

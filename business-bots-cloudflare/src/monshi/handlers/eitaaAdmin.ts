@@ -5,7 +5,7 @@ import { clearSession, loadSession, LOGIN_KEY, saveSession, type EitaaSession } 
 import type { MonshiCtx } from '../types';
 import { commandArgs } from './common';
 import { MirrorDb } from '../mirror/db';
-import { extractPost, TG_DOWNLOAD_LIMIT } from '../mirror/transform';
+import { extractPost, HTML_OPEN_HINT, isHtmlName, TG_DOWNLOAD_LIMIT } from '../mirror/transform';
 import { K_SAVED_PENDING } from '../mirror/worker';
 
 /** Queues the owner's document for the Eitaa Saved Messages; the mirror worker sends it (seconds to a minute). */
@@ -20,7 +20,8 @@ async function queueSavedDoc(ctx: MonshiCtx, m: any): Promise<void> {
   const queued = await new MirrorDb(app.raw).enqueue('saved', m.chat.id, m.message_id, 0, null, JSON.stringify(p), app.apps.now().getTime());
   if (!queued) return void (await ctx.reply('این فایل قبلاً فرستاده شده یا در صف است.'));
   await app.ctx.setState(K_SAVED_PENDING, '1');
-  await ctx.reply('⏳ فایل «' + (doc.file_name ?? 'بی‌نام') + '» در صف ارسال به Saved Messages ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).');
+  await ctx.reply('⏳ فایل «' + (doc.file_name ?? 'بی‌نام') + '» در صف ارسال به Saved Messages ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).' +
+    (isHtmlName(doc.file_name ?? '') ? '\n\nℹ️ فایل HTML در ایتا با نام «file» نشان داده می‌شود (نام اصلی در کپشن است). ' + HTML_OPEN_HINT : ''));
 }
 
 const HELP =
