@@ -167,6 +167,12 @@ describe('mirror: building Eitaa objects', () => {
     const doc = uploadedMedia(extractPost({ message_id: 1, chat: CH, document: { file_id: 'd', file_unique_id: 'd', file_name: 'a.pdf', mime_type: 'application/pdf' } }), f);
     expect(doc).toMatchObject({ flags: 16, mime_type: 'application/pdf', attributes: [{ _: 'documentAttributeFilename', file_name: 'a.pdf' }] });
     expect(uploadedMedia(extractPost({ message_id: 1, chat: CH, photo: [{ file_id: 'p', file_unique_id: 'p' }] }), f)).toEqual({ _: 'inputMediaUploadedPhoto', flags: 0, file: f });
+    // .html/.htm (any case): text/html with no filename attribute, the only way Eitaa takes and shows as HTML
+    for (const n of ['a.html', 'B.HTM', 'c.Html']) {
+      const html = uploadedMedia(extractPost({ message_id: 1, chat: CH, document: { file_id: 'd', file_unique_id: 'd', file_name: n, mime_type: 'application/octet-stream' } }), f);
+      expect(html).toEqual({ _: 'inputMediaUploadedDocument', flags: 16, file: f, mime_type: 'text/html', attributes: [] });
+    }
+    expect(uploadedMedia(extractPost({ message_id: 1, chat: CH, document: { file_id: 'd', file_unique_id: 'd', file_name: 'a.html.txt' } }), f)).toMatchObject({ attributes: [{ file_name: 'a.html.txt' }] });
   });
 
   it('splits into parts like Eitaa\'s web client (32 KB < 100 KB, 256 KB, 512 KB > 64 MB); from 10 MB inputFileBig', () => {
@@ -1090,7 +1096,7 @@ describe('mirror: media staged in Saved Messages, then forwarded', () => {
 
 // ─── documents to Saved Messages (/eitaa on a document) and /mirror_debug html ─
 
-import { crc32, docVariants, zipOne } from '../../src/monshi/mirror/docs';
+import { crc32, docMedia, docVariants, zipOne } from '../../src/monshi/mirror/docs';
 import { DOC_TESTS, HTML2_TESTS } from '../../src/monshi/mirror/debug';
 import { createHash } from 'node:crypto';
 
@@ -1109,11 +1115,13 @@ function docWithCaption(fileId: string, fileName: string, mime: string, size = 1
 
 describe('documents: variants and zip', () => {
   it('lists the ways: .html → stated MIME, then .html.txt (Eitaa refuses the name .html); others → MIME ways; never a zip', () => {
-    expect(docVariants('page.html', 'text/html').map((v) => [v.mime, v.name, v.force, !!v.zip])).toEqual([
-      ['text/html', 'page.html', true, false],
-      ['text/plain', 'page.html.txt', true, false],
+    expect(docVariants('page.html', 'text/html').map((v) => [v.mime, v.name, v.upName, !!v.noAttr, !!v.zip])).toEqual([
+      ['text/html', 'page.html', 'file.txt', true, false],
+      ['text/plain', 'page.html.txt', undefined, false, false],
     ]);
     expect(docVariants('Page.HTM').map((v) => [v.mime, v.name])).toEqual([['text/html', 'Page.HTM'], ['text/plain', 'Page.HTM.txt']]);
+    expect(docMedia(docVariants('a.html')[0], {}).attributes).toEqual([]);
+    expect(docMedia(docVariants('a.html')[1], {}).attributes).toEqual([{ _: 'documentAttributeFilename', file_name: 'a.html.txt' }]);
     // .txt: «text/plain» is already the stated type, so it isn't tried twice
     expect(docVariants('a.txt').map((v) => [v.mime, v.force, !!v.zip])).toEqual([
       ['text/plain', true, false], ['application/octet-stream', true, false], ['text/plain', false, false],
@@ -1150,7 +1158,10 @@ describe('documents to the Eitaa Saved Messages', () => {
     expect(e.calls[1].url).toBe(e.calls[0].url);
     const send = decodeCall(e.calls[1]);
     expect(send.peer).toEqual({ _: 'inputPeerSelf' });
-    expect(send.media).toMatchObject({ _: 'inputMediaUploadedDocument', flags: 16, mime_type: 'text/html', attributes: [{ _: 'documentAttributeFilename', file_name: 'صفحه.html' }] });
+    // .html: the only way Eitaa takes (html2 H4): text/html uploaded as file.txt, no filename attribute; name in the caption
+    expect(send.media).toMatchObject({ _: 'inputMediaUploadedDocument', flags: 16, mime_type: 'text/html', attributes: [] });
+    expect(send.media.file.name).toBe('file.txt');
+    expect(send.message).toBe('📄 صفحه.html');
     expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[333]' });
     expect(ownerTexts(t).at(-1)).toContain('✅ فایل «صفحه.html» در Saved Messages ایتا ذخیره شد');
     // the queue flag is cleared once nothing is left
@@ -1301,6 +1312,41 @@ describe('documents to the Eitaa Saved Messages', () => {
     staged(e3, 6);
     await work(t3);
     expect(decodeCall(e3.calls.find((c) => c.method === 'messages.sendMedia')!).media.file.md5_checksum).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  it('a channel post with an .html document is mirrored the html2 way (file.txt, no filename attribute), caption unchanged', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ caption: 'کپشن پست', document: { file_id: 'HT', file_unique_id: 'ht', file_name: 'page.html', mime_type: 'text/html' } }));
+    e.respond('upload.saveFilePart', OK);
+    staged(e, 7);
+    await work(t);
+    const send = decodeCall(e.calls.find((c) => c.method === 'messages.sendMedia')!);
+    expect(send.media).toMatchObject({ mime_type: 'text/html', attributes: [] });
+    expect(send.media.file.name).toBe('file.txt');
+    expect(send.message).toBe('کپشن پست');
+  });
+
+  it('/eitaa as a reply keeps the file\'s own caption (with its formatting); the .html name line goes after it', async () => {
+    const { t, e } = await setup({ configured: false });
+    const u = textUpdate(OWNER, '/eitaa');
+    u.message.reply_to_message = {
+      message_id: 778, date: 1, chat: { id: OWNER.id, type: 'private' }, caption: 'گزارش مهم', caption_entities: [{ type: 'bold', offset: 0, length: 5 }],
+      document: { file_id: 'R2', file_unique_id: 'r2', file_name: 'r.html', mime_type: 'text/html', file_size: 10 },
+    };
+    await t.send('monshi', u);
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 12));
+    await work(t);
+    const send = decodeCall(e.calls.find((c) => c.method === 'messages.sendMedia')!);
+    expect(send.message).toBe('گزارش مهم\n\n📄 r.html');
+    expect(send.entities).toEqual([expect.objectContaining({ _: 'messageEntityBold', offset: 0, length: 5 })]);
+    // a /eitaa caption itself is not copied; a non-html file gets no name line (Eitaa shows its name)
+    const { t: t2, e: e2 } = await setup({ configured: false });
+    await t2.send('monshi', docWithCaption('P', 'x.pdf', 'application/pdf'));
+    e2.respond('upload.saveFilePart', OK);
+    e2.respond('messages.sendMedia', sentReply(e2, 13));
+    await work(t2);
+    expect(decodeCall(e2.calls.find((c) => c.method === 'messages.sendMedia')!).message).toBe('');
   });
 
   it('a renamed or zipped fallback is explained to the owner', async () => {

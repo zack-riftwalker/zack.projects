@@ -181,6 +181,15 @@ export function fileName(p: MirrorPayload): string {
   return p.file?.file_name || p.type + '_' + p.message_id + '.' + (EXT[p.type] ?? 'bin');
 }
 
+/**
+ * Eitaa refuses any upload whose name says .html/.htm (MEDIA_EMPTY16: the filename attribute, the inputFile name, any
+ * case, trailing dot/space). /mirror_debug html2 found the one way it takes and shows as HTML: inputFile.name
+ * «file.txt», NO documentAttributeFilename, mime text/html (shown as «file», opens in the browser as HTML).
+ */
+export const isHtmlName = (name: string): boolean => /\.html?$/i.test(name.trim());
+export const HTML_UPLOAD_NAME = 'file.txt';
+export const isHtmlDoc = (p: MirrorPayload): boolean => p.type === 'document' && isHtmlName(fileName(p));
+
 /** The InputFile of a finished upload: big files (> 10 MB) have no md5 and use inputFileBig. */
 export function inputFile(fileId: string, size: number, name: string, md5 = ''): Record<string, unknown> {
   const parts = partCount(size);
@@ -195,6 +204,7 @@ export const md5Hex = (bytes: Uint8Array): string => createHash('md5').update(by
 /** inputMediaUploaded* for an uploaded file of this post. */
 export function uploadedMedia(p: MirrorPayload, file: Record<string, unknown>): Record<string, unknown> {
   if (p.type === 'photo') return { _: 'inputMediaUploadedPhoto', flags: 0, file };
+  if (isHtmlDoc(p)) return { _: 'inputMediaUploadedDocument', flags: 16, file, mime_type: 'text/html', attributes: [] };
   const f = p.file ?? ({} as MirrorFile);
   const name = { _: 'documentAttributeFilename', file_name: fileName(p) };
   const video = (round: boolean) => ({

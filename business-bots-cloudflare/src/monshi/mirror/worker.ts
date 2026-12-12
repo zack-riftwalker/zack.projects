@@ -17,7 +17,7 @@ import { docMedia, docVariants, extOf, zipOne } from './docs';
 import { MirrorDb, type MirrorRow } from './db';
 import {
   applyUsernameMap, fileName, inputFile, isBigFile, md5Hex, mirrorEntities, partCount, partSize, postLink, sentIds,
-  storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, type MirrorPayload,
+  storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, isHtmlDoc, HTML_UPLOAD_NAME, type MirrorPayload,
 } from './transform';
 
 /** Album items arrive as separate updates: wait this long after the newest one before sending the album. */
@@ -207,7 +207,7 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress, opts: Uplo
     if (!(r === true || r?._ === 'boolTrue')) throw new EitaaError('upload part ' + u.done + ' refused: ' + (r?._ ?? r));
     u.done += 1;
   }
-  return inputFile(u.file_id, bytes.length, opts.name ?? fileName(p), opts.md5 && !big ? md5Hex(bytes) : '');
+  return inputFile(u.file_id, bytes.length, opts.name ?? (isHtmlDoc(p) ? HTML_UPLOAD_NAME : fileName(p)), opts.md5 && !big ? md5Hex(bytes) : '');
 }
 
 // ─── sending ────────────────────────────────────────────────────────────────
@@ -542,7 +542,7 @@ async function processSaved(run: Run, row: MirrorRow): Promise<void> {
     while (prog.variant < variants.length) {
       const v = variants[prog.variant];
       if (!prog.file) {
-        const r = await uploadFile(run, p, prog, { name: v.name, prep: v.zip ? (b) => zipOne(name, b) : undefined, md5: true });
+        const r = await uploadFile(run, p, prog, { name: v.upName ?? v.name, prep: v.zip ? (b) => zipOne(name, b) : undefined, md5: true });
         if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
         if (r === 'too_big') {
           await db.save(row.id, { status: 'skipped', error: 'too_big', lease_until: 0 }, nowMs(run));
@@ -554,7 +554,10 @@ async function processSaved(run: Run, row: MirrorRow): Promise<void> {
       console.log('📨 [Mirror] saved doc «' + name + '» as ' + v.label + ' → ' + hostOf(host) + ' file ' + prog.file.id);
       try {
         const rid = randomLong();
-        const res = await call(run.app, run.s, 'messages.sendMedia', { flags: 0, peer: SELF, media: docMedia(v, prog.file), message: '', random_id: rid }, host);
+        // the owner's caption, and the file name when Eitaa won't show it (no filename attribute)
+        const ents = mirrorEntities(p.entities ?? []);
+        const message = (p.text ?? '') + (v.noAttr ? (p.text ? '\n\n' : '') + '📄 ' + name : '');
+        const res = await call(run.app, run.s, 'messages.sendMedia', { flags: ents.length ? 8 : 0, peer: SELF, media: docMedia(v, prog.file), message, random_id: rid, ...(ents.length ? { entities: ents } : {}) }, host);
         const id = sentIds(res, [rid])[0];
         await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify([id]), progress: JSON.stringify({ variant: prog.variant, tried: prog.tried }), lease_until: 0, error: null }, nowMs(run));
         await run.app.ctx.setState(K_DOC_OK(ext), v.label);

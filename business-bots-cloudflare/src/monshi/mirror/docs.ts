@@ -1,3 +1,5 @@
+import { HTML_UPLOAD_NAME } from './transform';
+
 /**
  * Sending a file to Eitaa as a document, with fallbacks: Eitaa has lately refused some files (e.g. .html) by type.
  * docVariants lists the ways to try, in order (stated MIME → octet-stream → text/plain → no force_file; for .html the
@@ -12,6 +14,10 @@ export interface DocVariant {
   /** flags.4 force_file: keep it a file (no media conversion) */
   force: boolean;
   zip?: boolean;
+  /** inputFile.name when it differs from name */
+  upName?: string;
+  /** no documentAttributeFilename (Eitaa then shows it as «file»; the name goes in the caption) */
+  noAttr?: boolean;
 }
 
 const MIME: Record<string, string> = {
@@ -28,13 +34,17 @@ export const extOf = (name: string): string => (/\.([A-Za-z0-9]{1,8})$/.exec(nam
 export function docVariants(fileName: string, mime?: string): DocVariant[] {
   const ext = extOf(fileName);
   const stated = mime || MIME[ext] || 'application/octet-stream';
-  const list: DocVariant[] = [{ label: stated, mime: stated, name: fileName, force: true }];
+  const list: DocVariant[] = [];
   if (ext === 'html' || ext === 'htm') {
-    // /mirror_debug doc: Eitaa refuses any file named .html (MEDIA_EMPTY16) whatever the MIME, md5 or part call, but
-    // the same bytes named .html.txt pass. Renamed so Eitaa sees a plain text file; the content is unchanged.
-    list.push({ label: '.' + ext + '.txt', mime: 'text/plain', name: fileName + '.txt', force: true });
-  } else {
+    // Eitaa refuses any upload named .html/.htm (MEDIA_EMPTY16) whatever the MIME, md5 or part call. /mirror_debug
+    // html2: it takes text/html uploaded as «file.txt» with no filename attribute, and opens it as HTML (H4); else
+    // the same bytes named .html.txt pass as plain text (rename it back to open it in a browser).
     list.push(
+      { label: 'text/html, no file name', mime: 'text/html', name: fileName, force: true, upName: HTML_UPLOAD_NAME, noAttr: true },
+      { label: '.' + ext + '.txt', mime: 'text/plain', name: fileName + '.txt', force: true },
+    );
+  } else {
+    list.push({ label: stated, mime: stated, name: fileName, force: true },
       { label: 'application/octet-stream', mime: 'application/octet-stream', name: fileName, force: true },
       { label: 'text/plain', mime: 'text/plain', name: fileName, force: true },
       { label: stated + ' without force_file', mime: stated, name: fileName, force: false },
@@ -43,14 +53,14 @@ export function docVariants(fileName: string, mime?: string): DocVariant[] {
   // no zipped fallback: Eitaa refuses a .zip too (MEDIA_EMPTY17)
   const seen = new Set<string>();
   return list.filter((v) => {
-    const k = v.mime + '|' + v.name + '|' + v.force + '|' + !!v.zip;
+    const k = v.mime + '|' + v.name + '|' + v.force + '|' + !!v.zip + '|' + (v.upName ?? '') + '|' + !!v.noAttr;
     return !seen.has(k) && !!seen.add(k);
   });
 }
 
 /** inputMediaUploadedDocument for an uploaded file and a variant. */
 export function docMedia(v: DocVariant, file: Record<string, unknown>): Record<string, unknown> {
-  return { _: 'inputMediaUploadedDocument', flags: v.force ? 16 : 0, file, mime_type: v.mime, attributes: [{ _: 'documentAttributeFilename', file_name: v.name }] };
+  return { _: 'inputMediaUploadedDocument', flags: v.force ? 16 : 0, file, mime_type: v.mime, attributes: v.noAttr ? [] : [{ _: 'documentAttributeFilename', file_name: v.name }] };
 }
 
 let CRC_TABLE: Uint32Array | undefined;

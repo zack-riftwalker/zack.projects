@@ -14,8 +14,9 @@ async function queueSavedDoc(ctx: MonshiCtx, m: any): Promise<void> {
   if (!(await loadSession(app))) return void (await ctx.reply('❌ اول اکانت ایتا را وصل کنید: /eitaa_login'));
   const doc = m.document;
   if ((doc.file_size ?? 0) > TG_DOWNLOAD_LIMIT) return void (await ctx.reply('⚠️ فایل بیشتر از ۲۰ مگابایت است و ربات تلگرام نمی‌تواند دانلودش کند.'));
-  const p = extractPost({ ...m, chat: { id: m.chat.id }, caption: undefined, caption_entities: undefined });
-  p.text = '';
+  // the file's own caption goes along (not the /eitaa command itself)
+  const isCmd = /^\/eitaa(@\w+)?\s*$/i.test(m.caption ?? '');
+  const p = extractPost({ ...m, chat: { id: m.chat.id }, ...(isCmd ? { caption: undefined, caption_entities: undefined } : {}) });
   const queued = await new MirrorDb(app.raw).enqueue('saved', m.chat.id, m.message_id, 0, null, JSON.stringify(p), app.apps.now().getTime());
   if (!queued) return void (await ctx.reply('این فایل قبلاً فرستاده شده یا در صف است.'));
   await app.ctx.setState(K_SAVED_PENDING, '1');
