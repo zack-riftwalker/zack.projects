@@ -253,8 +253,8 @@ export async function cmdMirrorDebug(ctx: MonshiCtx): Promise<void> {
   const s = await loadSession(ctx.app);
   if (!s) return void (await ctx.reply('❌ اول اکانت ایتا را وصل کنید: /eitaa'));
   const arg = commandArgs(ctx)[0];
-  const mode = arg === 'hosts' || arg === 'html' ? arg : 'sizes';
-  await ctx.reply('🧪 آزمایش ارسال ' + (mode === 'html' ? 'فایل HTML' : 'عکس') + ' به Saved Messages ایتای خودتان (عمومی نیست)…');
+  const mode = arg === 'hosts' ? 'hosts' : arg === 'doc' || arg === 'html' ? 'doc' : 'sizes';
+  await ctx.reply('🧪 آزمایش ارسال ' + (mode === 'doc' ? 'فایل (سند)' : 'عکس') + ' به Saved Messages ایتای خودتان (عمومی نیست)…');
   const r = await runMirrorDebug(ctx.app, s, mode);
   const ok = r.results.find((x) => x.ok);
   await ctx.reply(

@@ -35,6 +35,8 @@ export function docVariants(fileName: string, mime?: string): DocVariant[] {
     { label: stated + ' without force_file', mime: stated, name: fileName, force: false },
   ];
   if (ext === 'html') list.push({ label: '.htm', mime: 'text/html', name: base + '.htm', force: true });
+  // renamed so Eitaa sees a plain text file; the content is unchanged (rename it back to open it in a browser)
+  if (ext === 'html' || ext === 'htm') list.push({ label: '.' + ext + '.txt', mime: 'text/plain', name: fileName + '.txt', force: true });
   if (ext !== 'zip') list.push({ label: 'zipped (.zip)', mime: 'application/zip', name: (base || 'file') + '.zip', force: true, zip: true });
   const seen = new Set<string>();
   return list.filter((v) => {

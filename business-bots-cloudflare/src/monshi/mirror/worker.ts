@@ -16,7 +16,7 @@ import { eitaaPeer, K_FLOOD, loadMirrorConfig, type MirrorConfig } from './confi
 import { docMedia, docVariants, extOf, zipOne } from './docs';
 import { MirrorDb, type MirrorRow } from './db';
 import {
-  applyUsernameMap, fileName, inputFile, isBigFile, mirrorEntities, partCount, partSize, postLink, sentIds,
+  applyUsernameMap, fileName, inputFile, isBigFile, md5Hex, mirrorEntities, partCount, partSize, postLink, sentIds,
   storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, type MirrorPayload,
 } from './transform';
 
@@ -155,6 +155,11 @@ interface UploadOpts {
   name?: string;
   /** turns the downloaded bytes into what is uploaded (e.g. zipped); must give the same result every time */
   prep?: (bytes: Uint8Array) => Uint8Array;
+  /**
+   * real md5_checksum in the InputFile (files < 10 MB). Documents need it: with "" Eitaa answers MEDIA_EMPTY
+   * (/mirror_debug html, Dec 2026), while EitaaSharp, whose documents go through, sends the MD5. Photos work with "".
+   */
+  md5?: boolean;
 }
 
 async function uploadFile(run: Run, p: MirrorPayload, prog: Progress, opts: UploadOpts = {}): Promise<Record<string, unknown> | 'paused' | 'too_big'> {
@@ -202,7 +207,7 @@ async function uploadFile(run: Run, p: MirrorPayload, prog: Progress, opts: Uplo
     if (!(r === true || r?._ === 'boolTrue')) throw new EitaaError('upload part ' + u.done + ' refused: ' + (r?._ ?? r));
     u.done += 1;
   }
-  return inputFile(u.file_id, bytes.length, opts.name ?? fileName(p));
+  return inputFile(u.file_id, bytes.length, opts.name ?? fileName(p), opts.md5 && !big ? md5Hex(bytes) : '');
 }
 
 // ─── sending ────────────────────────────────────────────────────────────────
@@ -265,7 +270,7 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
     let manual: 'too_big' | 'unsupported' | null = p.type === 'unsupported' ? 'unsupported' : tooBigToDownload(p) ? 'too_big' : null;
     // staged already (a lost forward answer): no new upload, the same copy is forwarded again
     if (p.file && !manual && !prog.file && !prog.self_ids) {
-      const r = await uploadFile(run, p, prog);
+      const r = await uploadFile(run, p, prog, { md5: p.type !== 'photo' });
       if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
       if (r === 'too_big') manual = 'too_big';
       else prog.file = r;
@@ -334,7 +339,7 @@ async function sendUploaded(run: Run, row: MirrorRow, p: MirrorPayload, prog: Pr
       console.warn('🔁 [Mirror] ' + row.tg_message_id + ': parts lost on ' + hostOf(host) + ' (' + reason.slice(0, 80) + '), uploading again');
       delete prog.file;
       prog.upload = { file_id: randomLong(), done: 0, ...(path ? { path } : {}) };
-      const up = await uploadFile(run, p, prog);
+      const up = await uploadFile(run, p, prog, { md5: p.type !== 'photo' });
       if (up === 'paused' || up === 'too_big') throw err;
       prog.file = up;
     }
@@ -393,7 +398,7 @@ async function uploadMediaSelf(run: Run, p: MirrorPayload, prog: Progress, file:
       if (!PARTS_LOST.test(reason) || k >= TICK_UPLOADS || left(run) < partCount(p.file?.file_size ?? 0) + FINISH_UNITS + 1 || timeUp(run)) throw err;
       console.warn('🔁 [Mirror] ' + p.message_id + ': parts lost on ' + hostOf(host) + ' (' + reason.slice(0, 80) + '), uploading again');
       prog.upload = { file_id: randomLong(), done: 0, ...(path ? { path } : {}) };
-      const up = await uploadFile(run, p, prog);
+      const up = await uploadFile(run, p, prog, { md5: p.type !== 'photo' });
       if (up === 'paused' || up === 'too_big') throw err;
       file = up;
     }
@@ -434,7 +439,7 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
         if (p.type === 'unsupported' || !p.file) prog.excluded = 'unsupported';
         else if (tooBigToDownload(p)) prog.excluded = 'too_big';
         else {
-          const r = await uploadFile(run, p, prog);
+          const r = await uploadFile(run, p, prog, { md5: p.type !== 'photo' });
           if (r === 'paused') {
             await db.save(item.id, { progress: JSON.stringify(prog) }, nowMs(run));
             if (item.id !== leader.id) await db.save(leader.id, { lease_until: 0 }, nowMs(run));
@@ -537,7 +542,7 @@ async function processSaved(run: Run, row: MirrorRow): Promise<void> {
     while (prog.variant < variants.length) {
       const v = variants[prog.variant];
       if (!prog.file) {
-        const r = await uploadFile(run, p, prog, { name: v.name, prep: v.zip ? (b) => zipOne(name, b) : undefined });
+        const r = await uploadFile(run, p, prog, { name: v.name, prep: v.zip ? (b) => zipOne(name, b) : undefined, md5: true });
         if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
         if (r === 'too_big') {
           await db.save(row.id, { status: 'skipped', error: 'too_big', lease_until: 0 }, nowMs(run));
@@ -553,7 +558,10 @@ async function processSaved(run: Run, row: MirrorRow): Promise<void> {
         const id = sentIds(res, [rid])[0];
         await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify([id]), progress: JSON.stringify({ variant: prog.variant, tried: prog.tried }), lease_until: 0, error: null }, nowMs(run));
         await run.app.ctx.setState(K_DOC_OK(ext), v.label);
-        await tellOwner(run, '✅ فایل «' + v.name + '» در Saved Messages ایتا ذخیره شد' + (v.zip ? ' (زیپ‌شده)' : '') + '.' +
+        const changed = v.zip
+          ? '\n📦 ایتا خود فایل را قبول نکرد؛ زیپ‌شده‌ی آن فرستاده شد (بعد از باز کردن زیپ همان فایل است).'
+          : v.name !== name ? '\n✏️ ایتا نام «' + name + '» را قبول نکرد؛ با نام «' + v.name + '» فرستاده شد (محتوا همان است؛ برای باز کردن، پسوند را به حالت اول برگردانید).' : '';
+        await tellOwner(run, '✅ فایل «' + v.name + '» در Saved Messages ایتا ذخیره شد.' + changed +
           (prog.tried.length ? '\nروش موفق: ' + v.label + '\nرد شده‌ها:\n' + prog.tried.map((x) => '• ' + x).join('\n') : ''));
         return;
       } catch (err) {

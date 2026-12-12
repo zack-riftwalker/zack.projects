@@ -1091,6 +1091,8 @@ describe('mirror: media staged in Saved Messages, then forwarded', () => {
 // ─── documents to Saved Messages (/eitaa on a document) and /mirror_debug html ─
 
 import { crc32, docVariants, zipOne } from '../../src/monshi/mirror/docs';
+import { DOC_TESTS } from '../../src/monshi/mirror/debug';
+import { createHash } from 'node:crypto';
 
 let docMid = 50_000;
 /** The owner sends a document with the caption /eitaa (a caption command). */
@@ -1113,6 +1115,7 @@ describe('documents: variants and zip', () => {
       ['text/plain', 'page.html', true, false],
       ['text/html', 'page.html', false, false],
       ['text/html', 'page.htm', true, false],
+      ['text/plain', 'page.html.txt', true, false],
       ['application/zip', 'page.zip', true, true],
     ]);
     // .txt: «text/plain» is already the stated type, so it isn't tried twice
@@ -1218,22 +1221,73 @@ describe('documents to the Eitaa Saved Messages', () => {
     expect(rows(t)).toHaveLength(0);
   });
 
-  it('/mirror_debug html tries every way for an HTML file, reports each and deletes the successful test messages', async () => {
+  it('/mirror_debug doc (alias html) runs the control matrix: md5 vs "", plain vs extended part, other types, HTML ways', async () => {
     const { t, e } = await setup({ configured: false });
-    const n = docVariants('test.html', 'text/html').length;
+    const n = DOC_TESTS.length;
     e.respond('upload.saveFilePart', ...Array.from({ length: n }, () => OK));
-    const refused = { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_INVALID' };
-    e.respond('messages.sendMedia', refused, sentReply(e, 41), refused, refused, sentReply(e, 42), sentReply(e, 43));
+    const empty = { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY16 - ' };
+    // D1 (md5 "") refused, every way with a real md5 accepted
+    e.respond('messages.sendMedia', empty, ...Array.from({ length: n - 1 }, (_x, i) => sentReply(e, 100 + i)));
     e.respond('messages.deleteMessages', AFFECTED);
     await t.send('monshi', textUpdate(OWNER, '/mirror_debug html'));
-    const sends = e.calls.filter((c) => c.method === 'messages.sendMedia').map(decodeCall);
-    expect(sends.map((x) => x.media.mime_type)).toEqual(['text/html', 'application/octet-stream', 'text/plain', 'text/html', 'text/html', 'application/zip']);
+    const calls = e.calls.map((c) => [c.method, decodeCall(c)] as const);
+    const parts = calls.filter(([m]) => m === 'upload.saveFilePart').map(([, c]) => c);
+    const sends = calls.filter(([m]) => m === 'messages.sendMedia').map(([, c]) => c);
+    expect(sends).toHaveLength(n);
     expect(sends.every((x) => x.peer._ === 'inputPeerSelf')).toBe(true);
-    expect(decodeCall(e.calls.at(-1)!).id).toEqual([41, 42, 43]);
+    // D1 md5 "", D2 real md5 of the same bytes; D3 plain 3-field part and no force_file
+    expect(sends[0].media.file.md5_checksum).toBe('');
+    expect(sends[1].media.file.md5_checksum).toMatch(/^[0-9a-f]{32}$/);
+    expect(sends[1].media.file.md5_checksum).toBe(createHash('md5').update(Buffer.from(parts[1].bytes)).digest('hex'));
+    expect(parts[2].flags).toBe(0);
+    expect(sends[2].media.flags).toBe(0);
+    expect(sends[3].media).toMatchObject({ mime_type: 'application/pdf' });
+    expect(Buffer.from(parts[3].bytes).subarray(0, 5).toString()).toBe('%PDF-');
+    expect(sends[4].media).toMatchObject({ mime_type: 'image/jpeg' });
+    expect(parts[6].bytes.length).toBeGreaterThan(20_000);
+    expect(sends.map((x) => x.media.attributes[0].file_name)).toContain('test.html.txt');
+    expect(Buffer.from(parts[n - 1].bytes).readUInt32LE(0)).toBe(0x04034b50);
+    expect(decodeCall(e.calls.at(-1)!).id).toEqual(Array.from({ length: n - 1 }, (_x, i) => 100 + i));
     const report = ownerTexts(t).at(-1)!;
-    expect(report).toContain('❌ H: text/html · test.html');
-    expect(report).toContain('✅ H: application/octet-stream');
-    expect(report).toContain('test.htm');
-    expect(report).toContain('پاک شد');
+    expect(report).toContain('❌ D1');
+    expect(report).toContain('MEDIA_EMPTY16');
+    expect(report).toContain('✅ D2');
+    expect(report).toContain('✅ D11');
+  });
+
+  it('a document upload (saved or mirrored) carries the real md5; a photo keeps ""', async () => {
+    const { t, e } = await setup({ configured: false });
+    await t.send('monshi', docWithCaption('M1', 'x.pdf', 'application/pdf'));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 1));
+    await work(t);
+    const sent = decodeCall(e.calls.find((c) => c.method === 'messages.sendMedia')!);
+    expect(sent.media.file.md5_checksum).toBe(createHash('md5').update(Buffer.from(new Uint8Array(1000).fill(7))).digest('hex'));
+    const { t: t2, e: e2 } = await setup();
+    await t2.send('monshi', post({ caption: 'c', photo: [{ file_id: 'P', file_unique_id: 'p' }] }));
+    e2.respond('upload.saveFilePart', OK);
+    staged(e2, 5);
+    await work(t2);
+    expect(decodeCall(e2.calls.find((c) => c.method === 'messages.sendMedia')!).media.file.md5_checksum).toBe('');
+    const { t: t3, e: e3 } = await setup();
+    await t3.send('monshi', post({ caption: 'c', document: { file_id: 'F', file_unique_id: 'f', file_name: 'a.zip' } }));
+    e3.respond('upload.saveFilePart', OK);
+    staged(e3, 6);
+    await work(t3);
+    expect(decodeCall(e3.calls.find((c) => c.method === 'messages.sendMedia')!).media.file.md5_checksum).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  it('a renamed or zipped fallback is explained to the owner', async () => {
+    const { t, e } = await setup({ configured: false });
+    await t.send('monshi', docWithCaption('R', 'p.html', 'text/html'));
+    const n = docVariants('p.html', 'text/html').findIndex((v) => v.name === 'p.html.txt');
+    e.respond('upload.saveFilePart', ...Array.from({ length: n + 1 }, () => OK));
+    const empty = { _: 'rpc_error', error_code: 400, error_message: 'MEDIA_EMPTY16' };
+    e.respond('messages.sendMedia', ...Array.from({ length: n }, () => empty), sentReply(e, 9));
+    await work(t);
+    const last = ownerTexts(t).at(-1)!;
+    expect(last).toContain('✅ فایل «p.html.txt»');
+    expect(last).toContain('با نام «p.html.txt» فرستاده شد');
+    expect(rows(t)[0].status).toBe('sent');
   });
 });

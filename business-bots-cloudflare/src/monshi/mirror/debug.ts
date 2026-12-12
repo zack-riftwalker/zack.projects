@@ -6,8 +6,8 @@
 import type { MonshiApp } from '../../apps';
 import { call, randomLong, UPLOAD_ENDPOINTS } from '../eitaa/client';
 import type { EitaaSession } from '../eitaa/session';
-import { sentIds, storedMedia } from './transform';
-import { docMedia, docVariants, zipOne } from './docs';
+import { md5Hex, sentIds, storedMedia } from './transform';
+import { docMedia, zipOne } from './docs';
 
 const API_HOST = 'https://hasan.eitaa.ir/eitaa/';
 
@@ -129,51 +129,113 @@ async function tryOnce(app: MonshiApp, s: EitaaSession, v: Variant, host: string
  */
 export const DEBUG_HTML = new TextEncoder().encode('<!doctype html><html><head><meta charset="utf-8"><title>test</title></head><body><p>سلام mirror_debug</p></body></html>\n');
 
+/** A valid one-page PDF with a correct xref table. */
+export function minimalPdf(): Uint8Array {
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>',
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  objs.forEach((o, i) => {
+    offsets.push(out.length);
+    out += (i + 1) + ' 0 obj\n' + o + '\nendobj\n';
+  });
+  const xref = out.length;
+  out += 'xref\n0 ' + (objs.length + 1) + '\n0000000000 65535 f \n' + offsets.map((n) => String(n).padStart(10, '0') + ' 00000 n \n').join('');
+  out += 'trailer\n<< /Size ' + (objs.length + 1) + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+  return new TextEncoder().encode(out);
+}
+
+/** The HTML padded with a comment to about 20 KB (in case tiny files are refused). */
+export const bigHtml = (): Uint8Array => new TextEncoder().encode('<!doctype html><html><head><meta charset="utf-8"><title>t</title></head><body><!--' + 'x'.repeat(20_000) + '--><p>سلام</p></body></html>\n');
+
+type DocData = 'txt' | 'pdf' | 'jpg' | 'html' | 'html20k' | 'zip';
+export interface DocTest {
+  name: string;
+  data: DocData;
+  file: string;
+  mime: string;
+  /** real md5_checksum (EitaaSharp) vs "" (web client photos) */
+  md5: boolean;
+  /** peer + totalFileSize on saveFilePart (web client) vs the plain 3-field call (EitaaSharp) */
+  extra: boolean;
+  force: boolean;
+}
+
 /**
- * html mode: a tiny HTML file to Saved Messages as a document, every way of docVariants (MIME, name, force_file,
- * .htm, zipped), each a fresh upload on one upload host; every answer is reported, the test messages deleted.
+ * Round 3: every document way failed with MEDIA_EMPTY (even a zip), photos work. Controls first (old way vs
+ * EitaaSharp's: real MD5, plain saveFilePart, no force_file), then other types, then HTML in each way.
  */
-async function runHtmlDebug(app: MonshiApp, s: EitaaSession, host: string): Promise<{ results: VariantResult[]; sent: number[] }> {
+export const DOC_TESTS: DocTest[] = [
+  { name: 'D1: test.txt text/plain, md5 "" (old way)', data: 'txt', file: 'test.txt', mime: 'text/plain', md5: false, extra: true, force: true },
+  { name: 'D2: test.txt text/plain, real md5', data: 'txt', file: 'test.txt', mime: 'text/plain', md5: true, extra: true, force: true },
+  { name: 'D3: test.txt like EitaaSharp (md5, plain part, no force_file)', data: 'txt', file: 'test.txt', mime: 'text/plain', md5: true, extra: false, force: false },
+  { name: 'D4: test.pdf application/pdf, md5', data: 'pdf', file: 'test.pdf', mime: 'application/pdf', md5: true, extra: true, force: true },
+  { name: 'D5: test.jpg image/jpeg as a document, md5', data: 'jpg', file: 'test.jpg', mime: 'image/jpeg', md5: true, extra: true, force: true },
+  { name: 'D6: test.html text/html, md5', data: 'html', file: 'test.html', mime: 'text/html', md5: true, extra: true, force: true },
+  { name: 'D7: test.html ~20 KB text/html, md5', data: 'html20k', file: 'test.html', mime: 'text/html', md5: true, extra: true, force: true },
+  { name: 'D8: test.html like EitaaSharp', data: 'html', file: 'test.html', mime: 'text/html', md5: true, extra: false, force: false },
+  { name: 'D9: test.html application/octet-stream, md5', data: 'html', file: 'test.html', mime: 'application/octet-stream', md5: true, extra: true, force: true },
+  { name: 'D10: test.html.txt text/plain, md5', data: 'html', file: 'test.html.txt', mime: 'text/plain', md5: true, extra: true, force: true },
+  { name: 'D11: test.zip application/zip, md5', data: 'zip', file: 'test.zip', mime: 'application/zip', md5: true, extra: true, force: true },
+];
+
+function docBytes(d: DocData): Uint8Array {
+  switch (d) {
+    case 'txt': return new TextEncoder().encode('سلام — mirror_debug test file\n');
+    case 'pdf': return minimalPdf();
+    case 'jpg': return DEBUG_JPEG;
+    case 'html20k': return bigHtml();
+    case 'zip': return zipOne('test.html', DEBUG_HTML);
+    default: return DEBUG_HTML;
+  }
+}
+
+/** doc mode: each DOC_TESTS way to Saved Messages, a fresh upload each on one upload host; every answer reported. */
+async function runDocDebug(app: MonshiApp, s: EitaaSession, host: string): Promise<{ results: VariantResult[]; sent: number[] }> {
   const results: VariantResult[] = [];
   const sent: number[] = [];
   const tag = host.replace(/^https:\/\//, '').replace(/\/.*$/, '') + ' ';
-  for (const v of docVariants('test.html', 'text/html')) {
-    const name = 'H: ' + v.label + ' · ' + v.name + (v.force ? '' : ' · no force_file');
+  for (const t of DOC_TESTS) {
     if (app.apps.budget.remaining() < 5) {
-      results.push({ name, ok: false, detail: 'skipped (out of this request\'s call budget)' });
+      results.push({ name: t.name, ok: false, detail: 'skipped (out of this request\'s call budget)' });
       continue;
     }
-    const data = v.zip ? zipOne('test.html', DEBUG_HTML) : DEBUG_HTML;
+    const data = docBytes(t.data);
     const fileId = randomLong();
     let step = 'saveFilePart';
     try {
-      const part = await call(app, s, 'upload.saveFilePart', { file_id: fileId, file_part: 0, bytes: data, flags: 3, peer: { _: 'peerUser', user_id: s.me.id }, totalFileSize: data.length }, host);
+      const extra = t.extra ? { flags: 3, peer: { _: 'peerUser', user_id: s.me.id }, totalFileSize: data.length } : { flags: 0 };
+      const part = await call(app, s, 'upload.saveFilePart', { file_id: fileId, file_part: 0, bytes: data, ...extra }, host);
       if (!(part === true || part?._ === 'boolTrue')) {
-        results.push({ name, ok: false, detail: tag + 'saveFilePart → ' + short(part) });
+        results.push({ name: t.name, ok: false, detail: tag + 'saveFilePart → ' + short(part) });
         continue;
       }
       step = 'sendMedia';
       const rid = randomLong();
-      const file = { _: 'inputFile', id: fileId, parts: 1, name: v.name, md5_checksum: '' };
-      const r = await call(app, s, 'messages.sendMedia', { flags: 0, peer: { _: 'inputPeerSelf' }, media: docMedia(v, file), message: '', random_id: rid }, host);
+      const file = { _: 'inputFile', id: fileId, parts: 1, name: t.file, md5_checksum: t.md5 ? md5Hex(data) : '' };
+      const media = docMedia({ label: t.mime, mime: t.mime, name: t.file, force: t.force }, file);
+      const r = await call(app, s, 'messages.sendMedia', { flags: 0, peer: { _: 'inputPeerSelf' }, media, message: '', random_id: rid }, host);
       const id = sentIds(r, [rid])[0] ?? undefined;
       if (id) sent.push(id);
-      results.push({ name, ok: true, detail: tag + 'sendMedia → ' + short(r) + (id ? ' (id ' + id + ')' : '') });
+      results.push({ name: t.name, ok: true, detail: tag + 'sendMedia → ' + short(r) + (id ? ' (id ' + id + ')' : '') });
     } catch (err) {
-      results.push({ name, ok: false, detail: tag + step + ' ✗ ' + short(err) });
+      results.push({ name: t.name, ok: false, detail: tag + step + ' ✗ ' + short(err) });
     }
   }
   return { results, sent };
 }
 
-export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: 'hosts' | 'sizes' | 'html' = 'sizes'): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
+export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: 'hosts' | 'sizes' | 'doc' = 'sizes'): Promise<{ host: string; results: VariantResult[]; deleted?: boolean }> {
   // one upload host for the whole run, so «same host» really is the same host
   const host = UPLOAD_ENDPOINTS[Math.floor(Math.random() * UPLOAD_ENDPOINTS.length)];
   const results: VariantResult[] = [];
   let deleted: boolean | undefined;
   const sent: number[] = [];
-  if (mode === 'html') {
-    const h = await runHtmlDebug(app, s, host);
+  if (mode === 'doc') {
+    const h = await runDocDebug(app, s, host);
     if (h.sent.length) deleted = await call(app, s, 'messages.deleteMessages', { flags: 1, id: h.sent }).then(() => true, () => false);
     return { host, results: h.results, deleted };
   }

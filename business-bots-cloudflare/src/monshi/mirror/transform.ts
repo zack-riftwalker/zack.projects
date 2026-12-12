@@ -3,6 +3,7 @@
  * MirrorPayload (stored as the job's JSON), usernames are mapped to their Eitaa counterparts with entity offsets
  * kept right (UTF-16 code units — JS string indices are the same units), and the Eitaa TL objects are built.
  */
+import { createHash } from 'node:crypto';
 import type { MessageEntity } from 'grammy/types';
 import { toEitaaEntities } from '../eitaa/menu';
 
@@ -181,12 +182,15 @@ export function fileName(p: MirrorPayload): string {
 }
 
 /** The InputFile of a finished upload: big files (> 10 MB) have no md5 and use inputFileBig. */
-export function inputFile(fileId: string, size: number, name: string): Record<string, unknown> {
+export function inputFile(fileId: string, size: number, name: string, md5 = ''): Record<string, unknown> {
   const parts = partCount(size);
   return isBigFile(size)
     ? { _: 'inputFileBig', id: fileId, parts, name }
-    : { _: 'inputFile', id: fileId, parts, name, md5_checksum: '' };
+    : { _: 'inputFile', id: fileId, parts, name, md5_checksum: md5 };
 }
+
+/** Lowercase hex MD5 (node:crypto; Workers have it with nodejs_compat). */
+export const md5Hex = (bytes: Uint8Array): string => createHash('md5').update(bytes).digest('hex');
 
 /** inputMediaUploaded* for an uploaded file of this post. */
 export function uploadedMedia(p: MirrorPayload, file: Record<string, unknown>): Record<string, unknown> {
