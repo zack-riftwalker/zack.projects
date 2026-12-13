@@ -51,6 +51,13 @@ const sentReply = (e: E, base = 500) => () => {
   return { _: 'updates', updates: rids.map((r, i) => ({ _: 'updateMessageID', id: base + i, random_id: r })), users: [], chats: [], date: 1, seq: 0 };
 };
 const OK = { _: 'boolTrue' };
+const LATER = () => Math.floor(Date.now() / 1000) + 10_000;
+/** messages.getHistory of the Eitaa channel */
+const history = (messages: any[]) => ({ _: 'messages.channelMessages', flags: 0, pts: 1, count: messages.length, messages, chats: [], users: [] });
+const chMsg = (id: number, o: Record<string, any> = {}) => ({
+  _: 'message', flags: (o.media ? 1 << 9 : 0) | (o.grouped_id ? 1 << 17 : 0), id, peer_id: { _: 'peerChannel', channel_id: EITAA_CH.id }, date: LATER(), message: '', ...o,
+});
+const PHOTO_MEDIA = { _: 'messageMediaPhoto', flags: 0 };
 const AFFECTED = { _: 'messages.affectedMessages', pts: 1, pts_count: 1 };
 /** media: staged in Saved Messages (ids from selfBase), forwarded to the channel (ids from chanBase), copy deleted */
 function staged(e: E, chanBase: number, selfBase = 7000, album = false) {
@@ -435,11 +442,12 @@ describe('mirror: no double posts, retries, flood', () => {
     await work(t);
     expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1 });
     e.respond('messages.sendMessage', { _: 'rpc_error', error_code: 400, error_message: 'RANDOM_ID_DUPLICATE' });
+    e.respond('messages.getHistory', history([chMsg(55, { message: 'یک بار' })])); // the duplicate has no id: the channel says it is there
     await work(t, Date.now() + 60_000);
     const sends = e.calls.filter((c) => c.method === 'messages.sendMessage').map(decodeCall);
     expect(sends).toHaveLength(2);
     expect(sends[0].random_id).toBe(sends[1].random_id);
-    expect(rows(t)[0].status).toBe('sent');
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[55]' });
   });
 
   it('a claimed row is not worked on by a second worker at the same time', async () => {
@@ -758,9 +766,10 @@ describe('mirror: review fixes', () => {
     const { t, e, rids } = await albumSending();
     await t.send('monshi', post({ message_id: 200, media_group_id: 'G', photo: [{ file_id: 'Z', file_unique_id: 'z' }] }));
     e.respond('messages.forwardMessages', { _: 'rpc_error', error_code: 400, error_message: 'RANDOM_ID_DUPLICATE' });
+    e.respond('messages.getHistory', history([chMsg(310, { media: PHOTO_MEDIA, grouped_id: '9' }), chMsg(311, { media: PHOTO_MEDIA, grouped_id: '9' })]));
     e.respond('messages.deleteMessages', AFFECTED);
     await work(t, Date.now() + ALBUM_WAIT_MS + 60_000);
-    expect(e.methods()).toEqual(['messages.forwardMessages', 'messages.deleteMessages']);
+    expect(e.methods()).toEqual(['messages.forwardMessages', 'messages.getHistory', 'messages.deleteMessages']);
     expect(decodeCall(e.calls[0]).random_id).toEqual(rids);
     expect(decodeCall(e.calls[0]).id).toEqual([7000, 7001]); // the same staged copies
     const st = Object.fromEntries(rows(t).map((r) => [r.tg_message_id, r.status]));
@@ -1402,5 +1411,114 @@ describe('documents to the Eitaa Saved Messages', () => {
     expect(last).toContain('✅ فایل «p.html.txt»');
     expect(last).toContain('با نام «p.html.txt» فرستاده شد');
     expect(rows(t)[0].status).toBe('sent');
+  });
+});
+
+
+describe('mirror: a post is only «sent» once the channel shows it', () => {
+  const PHOTO = { photo: [{ file_id: 'P', file_unique_id: 'p' }], caption: 'کپشن عکس' };
+  const stageOnly = (e: E) => {
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 7000));
+  };
+  const nullForward = (e: E) => e.respond('messages.forwardMessages', { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 0 });
+
+  it('a forward answered without ids: the channel history is read and its id is recorded; then the staged copy is deleted', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post(PHOTO));
+    stageOnly(e);
+    nullForward(e);
+    e.respond('messages.getHistory', history([chMsg(88, { message: 'کپشن عکس', media: PHOTO_MEDIA })]));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[88]' });
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'messages.forwardMessages', 'messages.getHistory', 'messages.deleteMessages']);
+  });
+
+  it('not in the channel: nothing is marked sent, the staged copy is kept, the retry looks again and forwards with a new random_id (never twice)', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post(PHOTO));
+    stageOnly(e);
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    const t0 = Date.now();
+    await work(t, t0);
+    expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1, error: 'not confirmed in the channel' });
+    expect(e.methods()).not.toContain('messages.deleteMessages');
+    const first = decodeCall(e.calls.find((c) => c.method === 'messages.forwardMessages')!);
+    await work(t, t0 + 30_000); // backing off: nothing happens
+    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(1);
+    // retry 1: still absent → forwards the same staged copy again with a new random_id; the answer carries the id now
+    e.respond('messages.forwardMessages', sentReply(e, 91));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t, t0 + 61_000);
+    const fw = e.calls.filter((c) => c.method === 'messages.forwardMessages').map(decodeCall);
+    expect(fw).toHaveLength(2);
+    expect(fw[1].id).toEqual([7000]);
+    expect(fw[1].random_id).not.toEqual(first.random_id);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[91]' });
+    expect(e.methods().filter((m) => m === 'messages.deleteMessages')).toHaveLength(1);
+  });
+
+  it('the first try did land late: the retry finds it in the channel and does NOT forward again', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post(PHOTO));
+    stageOnly(e);
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    const t0 = Date.now();
+    await work(t, t0);
+    e.respond('messages.getHistory', history([chMsg(120, { message: 'کپشن عکس', media: PHOTO_MEDIA })]));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t, t0 + 61_000);
+    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(1);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[120]' });
+  });
+
+  it('a text post whose send gave no id is verified the same way', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ text: 'سلام دنیا' }));
+    e.respond('messages.sendMessage', { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 0 });
+    e.respond('messages.getHistory', history([chMsg(33, { message: 'سلام دنیا' })]));
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[33]' });
+  });
+
+  it('gives up after the last try: failed, the owner is told with the snippet and /mirror_post; the staged copy is never deleted', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ ...PHOTO, message_id: 715 }));
+    stageOnly(e);
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    let at = Date.now();
+    await work(t, at);
+    for (let i = 0; i < 4; i++) {
+      at += 6 * 60_000;
+      nullForward(e);
+      await work(t, at);
+    }
+    expect(rows(t)[0]).toMatchObject({ status: 'failed', attempts: 5 });
+    expect(ownerTexts(t).at(-1)).toContain('/mirror_post 715');
+    expect(ownerTexts(t).at(-1)).toContain('کپشن عکس');
+    expect(e.methods()).not.toContain('messages.deleteMessages');
+  });
+
+  it('/mirror_post re-opens a post that was marked sent with no Eitaa id; it is looked up first, then posted once', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ ...PHOTO, message_id: 715 }));
+    const id = rows(t)[0].id;
+    t.monshiDb.sqlite.prepare("UPDATE mirror_posts SET status = 'sent', eitaa_msg_ids = '[null]', progress = ? WHERE id = ?").run(JSON.stringify({ self_ids: [12571], random_id: '5', eitaa: EITAA_CH.id }), id);
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 715'));
+    expect(rows(t)[0]).toMatchObject({ status: 'sending', eitaa_msg_ids: null });
+    // not in the channel → uploaded again from Telegram (the old staged copy is not trusted), forwarded, id recorded
+    e.respond('messages.getHistory', history([]));
+    e.respond('upload.saveFilePart', OK);
+    staged(e, 777);
+    await work(t);
+    expect(e.methods()[0]).toBe('messages.getHistory');
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[777]' });
+    // a post that does have its id is left alone
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 715'));
+    expect(ownerTexts(t).at(-1)).toContain('قبلاً در ایتا منتشر شده');
   });
 });

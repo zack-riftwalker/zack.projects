@@ -16,7 +16,7 @@ import { eitaaPeer, K_FLOOD, loadMirrorConfig, type MirrorConfig } from './confi
 import { docMedia, docVariants, extOf, zipOne } from './docs';
 import { MirrorDb, type MirrorRow } from './db';
 import {
-  applyUsernameMap, fileName, inputFile, isBigFile, md5Hex, mirrorEntities, partCount, partSize, postLink, sentIds,
+  applyUsernameMap, fileName, matchHistory, inputFile, isBigFile, md5Hex, mirrorEntities, partCount, partSize, postLink, sentIds,
   storedMedia, tooBigToDownload, TYPE_FA, uploadedMedia, isHtmlDoc, HTML_OPEN_HINT, HTML_UPLOAD_NAME, type MirrorPayload,
 } from './transform';
 
@@ -49,6 +49,10 @@ interface Progress {
   member_of?: number;
   /** the Eitaa channel id it was sent to (edits and deletes must go to that one) */
   eitaa?: string;
+  /** unix seconds (−30 s) just before the first forward/send: our message in the channel is dated at or after it */
+  fwd_at?: number;
+  /** a send/forward was not confirmed in the channel: the next try looks there first and then sends with a new random_id */
+  unconf?: boolean;
 }
 
 interface Run {
@@ -259,6 +263,52 @@ async function published(run: Run, id: number, p: MirrorPayload, ids: (number | 
   });
 }
 
+// ─── confirming that a post is really in the channel ────────────────────────
+
+export const UNCONFIRMED_MAX = 5;
+/** wait before the n-th retry of a post that could not be confirmed in the channel: 1, 2, 5, 5, 5 min */
+export const UNCONFIRMED_BACKOFF = [60_000, 120_000, 300_000, 300_000, 300_000];
+const HISTORY_LIMIT = 20;
+const nowSec = (run: Run): number => Math.floor(nowMs(run) / 1000) - 30;
+
+/**
+ * Looks for our message among the channel's latest ones (1 call). Eitaa sometimes answers a forward/send without the
+ * new message's id (RANDOM_ID_DUPLICATE, or updates without updateMessageID): that is no proof it was posted.
+ */
+async function findPosted(run: Run, o: { since: number; count: number; media: boolean; text: string }): Promise<number[] | null> {
+  if (left(run) < 2) return null;
+  try {
+    const h = await call(run.app, run.s, 'messages.getHistory', {
+      peer: eitaaPeer(run.cfg.eitaa!), offset_id: 0, offset_date: 0, add_offset: 0, limit: HISTORY_LIMIT, max_id: 0, min_id: 0, hash: '0',
+    });
+    return matchHistory(h, o);
+  } catch (err) {
+    console.warn('⚠️ [Mirror] channel history read failed: ' + errText(err));
+    return null;
+  }
+}
+
+/**
+ * Not confirmed in the channel: the staged Saved Messages copy stays, nothing is marked sent, the next try comes after
+ * a backoff (and looks in the channel again before sending). After UNCONFIRMED_MAX tries: failed + the owner is told.
+ * true = final.
+ */
+async function unconfirmed(run: Run, row: MirrorRow, prog: Progress, p: MirrorPayload): Promise<boolean> {
+  const attempts = row.attempts + 1;
+  const now = nowMs(run);
+  prog.unconf = true;
+  if (attempts >= UNCONFIRMED_MAX) {
+    console.error('❌ [Mirror] ' + row.tg_message_id + ' not found in the channel after ' + attempts + ' tries, giving up');
+    await run.db.save(row.id, { status: 'failed', attempts, error: 'not confirmed in the channel', progress: JSON.stringify(prog), lease_until: 0 }, now);
+    await tellOwner(run, '❌ این پست در کانال ایتا دیده نشد (' + attempts + ' بار تلاش و بررسی شد).\n' + snippet(p) + '\n' +
+      'برای تلاش دوباره: /mirror_post ' + row.tg_message_id + '\n' + postLink(p));
+    return true;
+  }
+  console.warn('🔁 [Mirror] ' + row.tg_message_id + ' not found in the channel — retry ' + attempts + ' of ' + (UNCONFIRMED_MAX - 1));
+  await run.db.save(row.id, { attempts, error: 'not confirmed in the channel', progress: JSON.stringify(prog), next_at: now + UNCONFIRMED_BACKOFF[attempts - 1], lease_until: 0 }, now);
+  return false;
+}
+
 // ─── a single post ──────────────────────────────────────────────────────────
 
 async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<void> {
@@ -268,44 +318,74 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
   const prog = parseProgress(row.progress);
   try {
     let manual: 'too_big' | 'unsupported' | null = p.type === 'unsupported' ? 'unsupported' : tooBigToDownload(p) ? 'too_big' : null;
-    // staged already (a lost forward answer): no new upload, the same copy is forwarded again
-    if (p.file && !manual && !prog.file && !prog.self_ids) {
-      const r = await uploadFile(run, p, prog, { md5: p.type !== 'photo' });
-      if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
-      if (r === 'too_big') manual = 'too_big';
-      else prog.file = r;
-    }
-    if (manual) prog.manual = true;
     const caption = p.text.trim();
-    if (manual && !caption) {
-      await db.save(row.id, { status: 'skipped', progress: JSON.stringify(prog), lease_until: 0, error: manual }, nowMs(run));
-      await tellOwner(run, manualNotice(p, manual, false));
-      return;
-    }
-    prog.random_id ??= randomLong();
-    prog.eitaa = run.cfg.eitaa!.id;
-    await db.save(row.id, { status: 'sending', progress: JSON.stringify(prog) }, nowMs(run));
     const t = textParams(run, p);
-    const base = { flags: t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), message: t.message, random_id: prog.random_id, ...(t.entities ? { entities: t.entities } : {}) };
-    let ids: (number | null)[];
-    if (manual || !p.file) {
-      const r = await send(run, 'messages.sendMessage', base);
-      ids = r === null ? [null] : sentIds(r, [prog.random_id]);
-    } else {
-      // media: staged in Saved Messages (the upload's proven path), then forwarded to the channel without the author
-      if (!prog.self_ids) {
-        const selfRid = randomLong();
-        const r = await sendUploaded(run, row, p, prog, { ...base, peer: SELF, random_id: selfRid });
-        const selfId = r ? sentIds(r, [selfRid])[0] : null;
-        if (!selfId) throw new EitaaError('staging: Saved Messages id unknown (' + (r?._ ?? 'duplicate') + ')');
-        prog.self_ids = [selfId];
-        delete prog.file;
-        delete prog.upload;
-        await db.save(row.id, { progress: JSON.stringify(prog) }, nowMs(run)); // before the forward: a retry forwards the same copy
+    const asMedia = !manual && !!p.file;
+    let ids: (number | null)[] | null = null;
+    // an earlier try may have reached the channel without us learning its id: look there before sending again
+    if (prog.unconf && prog.fwd_at !== undefined) {
+      const found = await findPosted(run, { since: prog.fwd_at, count: 1, media: asMedia, text: t.message });
+      if (found) {
+        console.log('✅ [Mirror] ' + row.tg_message_id + ' verified in the channel (' + found.join(',') + ')');
+        ids = found;
+        if (prog.self_ids) await deleteSelf(run, prog.self_ids);
+      } else {
+        prog.random_id = randomLong(); // not there: a new send, a new random_id
+        prog.unconf = false;
       }
-      const r = await forwardToChannel(run, prog.self_ids, [prog.random_id]);
-      ids = r === null ? [null] : sentIds(r, [prog.random_id]);
-      await deleteSelf(run, prog.self_ids);
+    }
+    if (!ids) {
+      // staged already (a lost forward answer): no new upload, the same copy is forwarded again
+      if (p.file && !manual && !prog.file && !prog.self_ids) {
+        const r = await uploadFile(run, p, prog, { md5: p.type !== 'photo' });
+        if (r === 'paused') return void (await db.save(row.id, { progress: JSON.stringify(prog), lease_until: 0 }, nowMs(run)));
+        if (r === 'too_big') manual = 'too_big';
+        else prog.file = r;
+      }
+      if (manual) prog.manual = true;
+      if (manual && !caption) {
+        await db.save(row.id, { status: 'skipped', progress: JSON.stringify(prog), lease_until: 0, error: manual }, nowMs(run));
+        await tellOwner(run, manualNotice(p, manual, false));
+        return;
+      }
+      prog.random_id ??= randomLong();
+      prog.eitaa = run.cfg.eitaa!.id;
+      if (manual || !p.file) prog.fwd_at ??= nowSec(run);
+      await db.save(row.id, { status: 'sending', progress: JSON.stringify(prog) }, nowMs(run));
+      const base = { flags: t.entFlag, peer: eitaaPeer(run.cfg.eitaa!), message: t.message, random_id: prog.random_id, ...(t.entities ? { entities: t.entities } : {}) };
+      if (manual || !p.file) {
+        const r = await send(run, 'messages.sendMessage', base);
+        ids = r === null ? [null] : sentIds(r, [prog.random_id]);
+      } else {
+        // media: staged in Saved Messages (the upload's proven path), then forwarded to the channel without the author
+        if (!prog.self_ids) {
+          const selfRid = randomLong();
+          const r = await sendUploaded(run, row, p, prog, { ...base, peer: SELF, random_id: selfRid });
+          const selfId = r ? sentIds(r, [selfRid])[0] : null;
+          if (!selfId) throw new EitaaError('staging: Saved Messages id unknown (' + (r?._ ?? 'duplicate') + ')');
+          prog.self_ids = [selfId];
+          prog.fwd_at ??= nowSec(run);
+          delete prog.file;
+          delete prog.upload;
+          await db.save(row.id, { progress: JSON.stringify(prog) }, nowMs(run)); // before the forward: a retry forwards the same copy
+        } else if (prog.fwd_at === undefined) {
+          prog.fwd_at = nowSec(run);
+          await db.save(row.id, { progress: JSON.stringify(prog) }, nowMs(run));
+        }
+        const r = await forwardToChannel(run, prog.self_ids, [prog.random_id]);
+        ids = r === null ? [null] : sentIds(r, [prog.random_id]);
+      }
+      if (typeof ids[0] !== 'number') {
+        // no id in the answer: only the channel itself can tell whether it is there
+        const found = await findPosted(run, { since: prog.fwd_at!, count: 1, media: asMedia && !manual, text: t.message });
+        if (!found) {
+          await unconfirmed(run, row, prog, p);
+          return;
+        }
+        console.log('✅ [Mirror] ' + row.tg_message_id + ' verified in the channel (' + found.join(',') + ')');
+        ids = found;
+      }
+      if (prog.self_ids) await deleteSelf(run, prog.self_ids); // only now that the channel copy is confirmed
     }
     delete prog.upload;
     await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify(ids), progress: JSON.stringify(prog), lease_until: 0, error: null }, nowMs(run));
@@ -468,9 +548,27 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
     const excluded = group.find((g) => progs.get(g.id)!.excluded && payloads.get(g.id)!.text.trim());
     const excludedText = excluded ? payloads.get(excluded.id)! : undefined;
     const peer = eitaaPeer(run.cfg.eitaa!);
+    const checkText = excludedText ? textParams(run, excludedText).message : '';
+    const spec = (since: number) => ({ since, count: album.items.length || 1, media: album.items.length > 0, text: album.items.length ? '' : checkText });
+    let pre: (number | null)[] | null = null;
+    // an earlier try may have reached the channel without us learning its ids: look there before sending again
+    if (lp.unconf && lp.fwd_at !== undefined) {
+      const found = await findPosted(run, spec(lp.fwd_at));
+      if (found) {
+        console.log('✅ [Mirror] album ' + leader.tg_message_id + ' verified in the channel (' + found.join(',') + ')');
+        pre = found;
+        if (album.self_ids) await deleteSelf(run, album.self_ids);
+      } else {
+        album.random_ids = album.random_ids.map(() => randomLong());
+        lp.unconf = false;
+      }
+    }
     let r;
-    if (!album.items.length) {
+    if (pre) {
+      // already in the channel
+    } else if (!album.items.length) {
       if (excludedText) {
+        lp.fwd_at ??= nowSec(run);
         const t = textParams(run, excludedText);
         r = await send(run, 'messages.sendMessage', { flags: t.entFlag, peer, message: t.message, random_id: album.random_ids[0], ...(t.entities ? { entities: t.entities } : {}) });
       }
@@ -489,12 +587,28 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
         const selfIds = s ? sentIds(s, selfRids) : [];
         if (selfIds.length !== album.items.length || selfIds.some((x) => typeof x !== 'number')) throw new EitaaError('staging: Saved Messages ids unknown (' + (s?._ ?? 'duplicate') + ')');
         album.self_ids = selfIds as number[];
+        lp.fwd_at ??= nowSec(run);
         await db.save(leader.id, { progress: JSON.stringify(lp) }, nowMs(run)); // before the forward: a retry forwards the same copies
+      } else if (lp.fwd_at === undefined) {
+        lp.fwd_at = nowSec(run);
+        await db.save(leader.id, { progress: JSON.stringify(lp) }, nowMs(run));
       }
       r = await forwardToChannel(run, album.self_ids, album.random_ids);
-      await deleteSelf(run, album.self_ids);
     }
-    const ids = r === undefined ? [] : r === null ? album.random_ids.map(() => null) : sentIds(r, album.random_ids);
+    let ids: (number | null)[] = pre ?? (r === undefined ? [] : r === null ? album.random_ids.map(() => null) : sentIds(r, album.random_ids));
+    if (!pre && (album.items.length || r !== undefined) && !ids.some((x) => typeof x === 'number')) {
+      lp.fwd_at ??= nowSec(run);
+      const found = await findPosted(run, spec(lp.fwd_at));
+      if (!found) {
+        if (await unconfirmed(run, leader, lp, payloads.get(leader.id)!)) {
+          await db.markFailed(group.filter((g) => g.id !== leader.id).map((g) => g.id), 'album failed', nowMs(run));
+        }
+        return;
+      }
+      console.log('✅ [Mirror] album ' + leader.tg_message_id + ' verified in the channel (' + found.join(',') + ')');
+      ids = found;
+    }
+    if (!pre && album.self_ids) await deleteSelf(run, album.self_ids); // only now that the channel copy is confirmed
     const idOf = new Map<number, (number | null)[]>();
     if (album.items.length) album.items.forEach((id, i) => idOf.set(id, [ids[i] ?? null]));
     else if (ids.length) idOf.set(leader.id, [ids[0] ?? null]);

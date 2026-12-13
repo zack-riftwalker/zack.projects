@@ -257,6 +257,26 @@ export function sentIds(r: any, randomIds: string[]): (number | null)[] {
   return ids;
 }
 
+/**
+ * Finds what we just posted among the channel's latest messages (messages.getHistory): messages dated ≥ `since`, with
+ * media iff `media`; one message must carry exactly our text, an album is the group (grouped_id) of `count` items —
+ * or `count` media messages in a row. Returns their ids ascending, or null when it isn't there (yet).
+ */
+export function matchHistory(history: any, o: { since: number; count: number; media: boolean; text: string }): number[] | null {
+  const msgs: any[] = (history?.messages ?? []).filter((m: any) => m?._ === 'message' && typeof m.id === 'number' && (m.date ?? 0) >= o.since);
+  const hasMedia = (m: any) => !!m.media && m.media._ !== 'messageMediaEmpty' && m.media._ !== 'messageMediaWebPage';
+  const cand = msgs.filter((m) => hasMedia(m) === o.media).sort((a, b) => a.id - b.id);
+  if (o.count <= 1) {
+    const want = o.text.trim();
+    const m = cand.find((x) => String(x.message ?? '').trim() === want);
+    return m ? [m.id] : null;
+  }
+  const groups = new Map<string, any[]>();
+  for (const m of cand) if (m.grouped_id) groups.set(String(m.grouped_id), [...(groups.get(String(m.grouped_id)) ?? []), m]);
+  for (const g of groups.values()) if (g.length === o.count) return g.map((m) => m.id);
+  return !groups.size && cand.length === o.count ? cand.map((m) => m.id) : null;
+}
+
 /** Link to a Telegram channel post (public → t.me/name/id, private → t.me/c/<id>/id). */
 export function postLink(p: MirrorPayload): string {
   if (p.chat.username) return 'https://t.me/' + p.chat.username + '/' + p.message_id;

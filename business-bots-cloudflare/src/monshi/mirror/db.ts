@@ -139,6 +139,15 @@ export class MirrorDb {
     return res.reduce((n, x) => n + x.meta.changes, 0);
   }
 
+  /** Sent → being sent again (its Eitaa ids were never learnt); the worker looks in the channel first, so nothing is posted twice. */
+  async reopen(rows: { id: number; progress: string | null }[], now: number): Promise<number> {
+    if (!rows.length) return 0;
+    const res = await this.db.batch(rows.map((r) => this.db.prepare(
+      "UPDATE mirror_posts SET status = 'sending', attempts = 0, error = NULL, eitaa_msg_ids = NULL, next_at = 0, lease_until = 0, progress = ?, updated_at = ? WHERE id = ? AND status = 'sent'",
+    ).bind(r.progress, now, r.id)));
+    return res.reduce((n, x) => n + x.meta.changes, 0);
+  }
+
   async markDeleted(ids: number[], now: number): Promise<void> {
     if (!ids.length) return;
     await this.db.prepare(

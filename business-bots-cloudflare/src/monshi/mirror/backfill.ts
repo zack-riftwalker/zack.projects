@@ -80,6 +80,38 @@ export async function requeueFailed(app: MonshiApp, ch: TgChannel, rows: MirrorR
   return { requeued: out.length ? await db.requeue(out, app.apps.now().getTime()) : 0, unsafe };
 }
 
+const noIds = (r: MirrorRow): boolean => {
+  try {
+    const ids = JSON.parse(r.eitaa_msg_ids ?? 'null');
+    return Array.isArray(ids) && !ids.some((x) => typeof x === 'number');
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A post marked sent whose Eitaa message id was never learnt (a null forward answer) may not be in the channel at all.
+ * It is opened again: the worker looks in the channel first (no double post), else sends it again
+ * or from Telegram. Single posts only (a sent album keeps no media to send again). Returns the number of rows reopened.
+ */
+export async function reopenUnconfirmed(app: MonshiApp, rows: MirrorRow[]): Promise<number> {
+  const db = new MirrorDb(app.raw);
+  const now = app.apps.now().getTime();
+  const done = new Set<number>();
+  const out: { id: number; progress: string | null }[] = [];
+  for (const r of rows) {
+    if (r.kind !== 'post' || r.status !== 'sent' || done.has(r.id)) continue;
+    const prog = r.progress ? JSON.parse(r.progress) : {};
+    if (r.media_group_id || prog.album || typeof prog.member_of === 'number' || !noIds(r)) continue; // albums keep no media to send again
+    done.add(r.id);
+    prog.unconf = true;
+    prog.fwd_at = Math.floor(r.updated_at / 1000) - 300; // looked for in the channel first
+    delete prog.self_ids; // the staged copy was deleted when it was "sent"
+    out.push({ id: r.id, progress: JSON.stringify(prog) });
+  }
+  return out.length ? db.reopen(out, now) : 0;
+}
+
 /** Forwards a post to the owner's chat (silently) to read its content; the caller deletes the copy. */
 async function readPost(app: MonshiApp, ch: TgChannel, id: number): Promise<{ msg: any; copy: number } | { error: string }> {
   try {
@@ -107,6 +139,7 @@ export async function mirrorOne(app: MonshiApp, ch: TgChannel, id: number): Prom
     const r = await requeueFailed(app, ch, [existing]);
     return { result: r.unsafe.length ? 'maybe_sent' : r.requeued ? 'requeued' : 'exists' };
   }
+  if (existing?.status === 'sent' && (await reopenUnconfirmed(app, [existing])) > 0) return { result: 'requeued' };
   if (existing) return { result: 'exists' };
   const r = await readPost(app, ch, id);
   if ('error' in r) return { result: 'error', error: r.error };
@@ -145,6 +178,7 @@ export async function mirrorLast(app: MonshiApp, ch: TgChannel, n: number): Prom
   const known = await new MirrorDb(app.raw).postsByIds(ch.id, found.flat());
   const knownIds = new Set(known.map((k) => k.tg_message_id));
   const again = await requeueFailed(app, ch, known);
+  again.requeued += await reopenUnconfirmed(app, known);
   const read: { id: number; msg: any; group: string | null }[] = [];
   const copies: number[] = [];
   const failed: string[] = [];

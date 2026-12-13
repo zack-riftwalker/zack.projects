@@ -227,7 +227,7 @@ export async function cmdMirrorPost(ctx: MonshiCtx): Promise<void> {
   if (!id) return void (await ctx.reply('لینک یا شماره‌ی یک پست همین کانال را بفرستید، مثلاً:\n/mirror_post https://t.me/' + (cfg.tg!.username ?? 'c/…') + '/123'));
   const r = await mirrorOne(ctx.app, cfg.tg!, id);
   await ctx.reply(r.result === 'queued' ? '⏳ پست ' + id + ' در صف انتشار ایتا قرار گرفت (چند ثانیه تا ۱ دقیقه).'
-    : r.result === 'requeued' ? '🔁 پست ' + id + ' قبلاً ناموفق بود؛ دوباره در صف انتشار ایتا قرار گرفت.'
+    : r.result === 'requeued' ? '🔁 پست ' + id + ' قبلاً ناموفق بود یا در کانال ایتا دیده نشد؛ دوباره در صف انتشار ایتا قرار گرفت.'
     : r.result === 'maybe_sent' ? '⚠️ ارسال قبلی این آلبوم شاید به ایتا رسیده باشد (خطای شبکه)؛ برای جلوگیری از انتشار دوباره، دوباره فرستاده نمی‌شود. کانال ایتا را چک کنید.'
     : r.result === 'exists' ? 'این پست قبلاً در ایتا منتشر شده یا در صف است.'
     : '❌ پست ' + id + ' خوانده نشد: ' + r.error);
