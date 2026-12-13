@@ -12,7 +12,7 @@ import {
   escapeMarkdown, escapeHtml, formatPrice, buildPagedKeyboard, formatJalaliDate, parseLocalDateTime,
 } from '../utils';
 import {
-  loadCatalogEntries, sortOptions, optionRowLabels, optionRowIsSplit, optionButtonLabel, groupHeaderText, priceLines, priceStrikeEntity, hasCompareAt, type CatalogEntry,
+  loadCatalogEntries, sortOptions, optionButtonLabel, groupHeaderText, priceLines, priceStrikeEntity, hasCompareAt, type CatalogEntry,
 } from '../catalog';
 import { customerContactRow, customerRefHtml, sendToAdmins } from '../customerRef';
 import {
@@ -473,14 +473,10 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
     }
 
     await ctx.answerCallbackQuery();
-    // two buttons per row, both opening the same product: its label and its price
-    const rows = sortOptions(options).map((p) => {
-      const l = optionRowLabels(p);
-      const style = p.is_available === 0 ? 'danger' : 'success';
-      // name too long for half a row → one full-width «label | price» button instead of a truncated pair
-      if (!optionRowIsSplit(p)) return [Markup.button.callback(optionButtonLabel(p), 'cust_prod_' + p.id, style)];
-      return [Markup.button.callback(l.name, 'cust_prod_' + p.id, style), Markup.button.callback(l.price, 'cust_prod_' + p.id, style)];
-    });
+    // one full-width «label | price» button per option (uniform table; unavailable options keep their ⛔️ look)
+    const rows = sortOptions(options).map((p) => [
+      Markup.button.callback(optionButtonLabel(p), 'cust_prod_' + p.id, p.is_available === 0 ? 'danger' : 'success'),
+    ]);
     rows.push([Markup.button.callback('🔙 بازگشت', 'cust_catalog_page_0')]);
     rows.push([HOME_BTN()]);
     await showScreen(ctx, groupHeaderText(group.name), { parse_mode: 'Markdown', ...Markup.inlineKeyboard(rows) });

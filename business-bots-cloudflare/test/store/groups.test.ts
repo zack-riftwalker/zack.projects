@@ -97,8 +97,8 @@ describe('storefront group flow', () => {
     expect(edit.text).toContain('لطفاً مدت/نوع را انتخاب کنید:');
     const rows = edit.reply_markup.inline_keyboard;
     expect(rows.map((r: any[]) => r[0].callback_data)).toEqual(['cust_prod_' + a, 'cust_prod_' + b, 'cust_catalog_page_0', 'ui_menu_home']);
-    expect(rows[0].map((b: any) => b.callback_data)).toEqual(['cust_prod_' + a, 'cust_prod_' + a]);
-    expect(rows[0].map((b: any) => b.text)).toEqual(['۱ ماهه', '۱۰۰ تومان']);
+    expect(rows[0].map((b: any) => b.callback_data)).toEqual(['cust_prod_' + a]);
+    expect(rows[0].map((b: any) => b.text)).toEqual(['۱ ماهه  |  ۱۰۰ ت']);
 
     await t.send('store', callbackUpdate(CUSTOMER, 'cust_catalog_page_0'));
     const back = t.tg.of('sendMessage').at(-1)!.payload;
@@ -113,8 +113,8 @@ describe('storefront group flow', () => {
     seedOption(t, g, 'GPT', '۳ ماهه', { available: 0, duration: 90 });
     await t.send('store', callbackUpdate(CUSTOMER, 'cust_grp_' + g));
     const rows = t.tg.of('sendMessage').at(-1)!.payload.reply_markup.inline_keyboard;
-    expect(rows.map((r: any[]) => r.map((b) => b.text))).toEqual([['⛔️ ۱ ماهه', 'ناموجود'], ['⛔️ ۳ ماهه', 'ناموجود'], ['🔙 بازگشت'], ['🏠 منوی اصلی']]);
-    expect(rows[0].map((b: any) => b.style)).toEqual(['danger', 'danger']);
+    expect(rows.map((r: any[]) => r.map((b) => b.text))).toEqual([['⛔️ ۱ ماهه (ناموجود)'], ['⛔️ ۳ ماهه (ناموجود)'], ['🔙 بازگشت'], ['🏠 منوی اصلی']]);
+    expect(rows[0].map((b: any) => b.style)).toEqual(['danger']);
     await t.send('store', callbackUpdate(CUSTOMER, 'cust_prod_' + a));
     expect(JSON.stringify(t.tg.of('sendMessage').at(-1)!.payload.reply_markup)).toContain('waitlist_join_' + a);
   });

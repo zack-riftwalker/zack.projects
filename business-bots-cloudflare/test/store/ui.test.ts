@@ -347,7 +347,7 @@ describe('shop screens', () => {
     expect(one(t.storeDb, 'SELECT COUNT(*) AS n FROM orders').n).toBe(0);
   });
 
-  it('a product in a 2-option group goes back to its table; a group table has the 2-column rows; unavailable in red', async () => {
+  it('a product in a 2-option group goes back to its table; a group table has one full-width button per option; unavailable in red', async () => {
     const t = makeTestEnv({ monshi: false });
     q(t.storeDb, "INSERT INTO product_groups (name) VALUES ('Grp_*')");
     q(t.storeDb, "INSERT INTO customer_products (name, price, duration_days, group_id, option_label, is_available) VALUES ('G — a', 800, 30, 1, 'a', 1), ('G — b', 2000, 90, 1, 'b', 0)");
@@ -357,14 +357,8 @@ describe('shop screens', () => {
     const table = t.tg.of('editMessageText').at(-1)!.payload;
     expect(table.text).toContain('Grp\\_\\*'); // escaped for Markdown
     const rows = table.reply_markup.inline_keyboard;
-    expect(rows[0]).toEqual([
-      { text: 'a', callback_data: 'cust_prod_1', style: 'success' },
-      { text: '۸۰۰ تومان', callback_data: 'cust_prod_1', style: 'success' },
-    ]);
-    expect(rows[1]).toEqual([
-      { text: '⛔️ b', callback_data: 'cust_prod_2', style: 'danger' },
-      { text: 'ناموجود', callback_data: 'cust_prod_2', style: 'danger' },
-    ]);
+    expect(rows[0]).toEqual([{ text: 'a  |  ۸۰۰ ت', callback_data: 'cust_prod_1', style: 'success' }]);
+    expect(rows[1]).toEqual([{ text: '⛔️ b (ناموجود)', callback_data: 'cust_prod_2', style: 'danger' }]);
     await press(t, 'cust_prod_1');
     expect(kbOf({ payload: t.tg.of('editMessageText').at(-1)!.payload }).flat().map((b) => b.callback_data)).toContain('cust_grp_1');
     await press(t, 'cust_prod_2');

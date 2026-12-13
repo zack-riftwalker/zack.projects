@@ -59,10 +59,10 @@ describe('compare-at price: storefront', () => {
     q(t.storeDb, "INSERT INTO product_groups (name) VALUES ('GPT')");
     q(t.storeDb, "INSERT INTO customer_products (name, price, duration_days, group_id, option_label, compare_at_price) VALUES ('GPT — ۱ ماهه', 800, 30, 1, '۱ ماهه', 1000), ('GPT — ۳ ماهه', 2000, 90, 1, '۳ ماهه', NULL)");
     await t.send('store', callbackUpdate(CUST, 'cust_grp_1'));
-    // the table: one row per option, the option's label and its price (🔥 when a compare-at price applies)
+    // the table: one full-width «label | price» button per option (🔥 when a compare-at price applies)
     const rows = t.tg.of('sendMessage').at(-1)!.payload.reply_markup.inline_keyboard;
-    expect(rows[0].map((b: any) => b.text)).toEqual(['۱ ماهه', fa(800) + ' تومان 🔥']);
-    expect(rows[1].map((b: any) => b.text)).toEqual(['۳ ماهه', fa(2000) + ' تومان']);
+    expect(rows[0].map((b: any) => b.text)).toEqual(['۱ ماهه  |  ' + fa(800) + ' ت 🔥']);
+    expect(rows[1].map((b: any) => b.text)).toEqual(['۳ ماهه  |  ' + fa(2000) + ' ت']);
   });
 });
 
@@ -104,20 +104,5 @@ describe('compare-at price: admin edit', () => {
     await t.send('store', callbackUpdate(CUST, 'cust_prod_1'));
     expect(t.tg.texts(CUST.id).at(-1)).toContain('💰 قیمت: ' + fa(1200000) + ' تومان');
     expect(cmp(t)).toBe(1000000); // not cleared automatically
-  });
-});
-
-describe('group table: long option names', () => {
-  const base: any = { id: 7, name: 'ChatGPT — x', price: 800, is_available: 1, compare_at_price: null };
-  it('«پلاس اکانت آماده · یک‌ماهه» becomes one full-width button; short names keep the 2-button row', async () => {
-    const { optionRowIsSplit } = await import('../../src/store/catalog');
-    const { fitRows } = await import('../../src/lib/markup');
-    expect(optionRowIsSplit({ ...base, option_label: 'پلاس اکانت آماده · یک‌ماهه' })).toBe(false);
-    expect(optionRowIsSplit({ ...base, option_label: '۱ ماهه' })).toBe(true);
-    // a kept pair is not split again by fitRows
-    const { optionRowLabels } = await import('../../src/store/catalog');
-    const l = optionRowLabels({ ...base, option_label: '۱ ماهه' });
-    const row = [{ text: l.name, callback_data: 'a' }, { text: l.price, callback_data: 'a' }];
-    expect(fitRows([row])).toEqual([row]);
   });
 });
