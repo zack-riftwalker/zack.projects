@@ -1521,4 +1521,28 @@ describe('mirror: a post is only «sent» once the channel shows it', () => {
     await t.send('monshi', textUpdate(OWNER, '/mirror_post 715'));
     expect(ownerTexts(t).at(-1)).toContain('قبلاً در ایتا منتشر شده');
   });
+
+  it('recovery uses a NEW random_id and a fresh fwd_at; a forward that again answers without an id is never saved as sent', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post({ ...PHOTO, message_id: 715 }));
+    const id = rows(t)[0].id;
+    t.monshiDb.sqlite.prepare("UPDATE mirror_posts SET status = 'sent', eitaa_msg_ids = '[null]', progress = ? WHERE id = ?").run(JSON.stringify({ self_ids: [12571], random_id: 'OLD', eitaa: EITAA_CH.id }), id);
+    await t.send('monshi', textUpdate(OWNER, '/mirror_post 715'));
+    expect(JSON.parse(rows(t)[0].progress).random_id).not.toBe('OLD');
+    e.respond('messages.getHistory', history([]));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 7100));
+    nullForward(e);
+    const t0 = Date.now();
+    await work(t, t0);
+    const r = rows(t)[0];
+    expect(r.status).toBe('sending'); // never 'sent' with null ids
+    expect(r.eitaa_msg_ids).toBeNull();
+    const prog = JSON.parse(r.progress);
+    expect(prog).toMatchObject({ unconf: true, self_ids: [7100] });
+    expect(prog.fwd_at).toBeGreaterThan(Math.floor(t0 / 1000) - 100); // fresh, not the stale one from the first attempt
+    const fw = decodeCall(e.calls.find((c) => c.method === 'messages.forwardMessages')!);
+    expect(fw.random_id).toEqual([prog.random_id]);
+    expect(fw.random_id).not.toContain('OLD');
+  });
 });

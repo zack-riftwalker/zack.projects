@@ -9,6 +9,7 @@ import type { MonshiApp } from '../../apps';
 import type { TgChannel } from './config';
 import { MirrorDb, type MirrorRow } from './db';
 import { extractPost } from './transform';
+import { randomLong } from '../eitaa/client';
 
 export const MAX_LAST = 5;
 /** Forwards one /mirror_last may make (each costs a Telegram call; the copies go in one deleteMessages). */
@@ -105,6 +106,7 @@ export async function reopenUnconfirmed(app: MonshiApp, rows: MirrorRow[]): Prom
     if (r.media_group_id || prog.album || typeof prog.member_of === 'number' || !noIds(r)) continue; // albums keep no media to send again
     done.add(r.id);
     prog.unconf = true;
+    prog.random_id = randomLong(); // the old one is probably burnt (RANDOM_ID_DUPLICATE → no id)
     prog.fwd_at = Math.floor(r.updated_at / 1000) - 300; // looked for in the channel first
     delete prog.self_ids; // the staged copy was deleted when it was "sent"
     out.push({ id: r.id, progress: JSON.stringify(prog) });

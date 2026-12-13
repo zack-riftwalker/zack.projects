@@ -265,6 +265,8 @@ async function published(run: Run, id: number, p: MirrorPayload, ids: (number | 
 
 // ─── confirming that a post is really in the channel ────────────────────────
 
+/** Logged with every post worked on: tells which build is really running (a Durable Object can keep an old bundle). */
+export const MIRROR_BUILD = 'verify-2';
 export const UNCONFIRMED_MAX = 5;
 /** wait before the n-th retry of a post that could not be confirmed in the channel: 1, 2, 5, 5, 5 min */
 export const UNCONFIRMED_BACKOFF = [60_000, 120_000, 300_000, 300_000, 300_000];
@@ -276,17 +278,28 @@ const nowSec = (run: Run): number => Math.floor(nowMs(run) / 1000) - 30;
  * new message's id (RANDOM_ID_DUPLICATE, or updates without updateMessageID): that is no proof it was posted.
  */
 async function findPosted(run: Run, o: { since: number; count: number; media: boolean; text: string }): Promise<number[] | null> {
-  if (left(run) < 2) return null;
+  if (left(run) < 2) {
+    console.warn('🔎 [Mirror] verify skipped: call budget (' + left(run) + ' left)');
+    return null;
+  }
   try {
     const h = await call(run.app, run.s, 'messages.getHistory', {
       peer: eitaaPeer(run.cfg.eitaa!), offset_id: 0, offset_date: 0, add_offset: 0, limit: HISTORY_LIMIT, max_id: 0, min_id: 0, hash: '0',
     });
-    return matchHistory(h, o);
+    const found = matchHistory(h, o);
+    const msgs: any[] = h?.messages ?? [];
+    console.log('🔎 [Mirror] verify ' + (found ? 'FOUND ' + found.join(',') : 'NOT FOUND') + ' (' + h?._ + ', ' + msgs.length + ' messages, newest ' +
+      msgs.map((m) => m?.id).filter((x) => typeof x === 'number').sort((a, b) => b - a)[0] + ', since ' + o.since + ', ' + o.count + (o.media ? ' media' : ' text') + ')');
+    return found;
   } catch (err) {
     console.warn('⚠️ [Mirror] channel history read failed: ' + errText(err));
     return null;
   }
 }
+
+/** What Eitaa answered when it gave no message id (so we can see what it returns). */
+const replyShape = (r: any): string =>
+  r === null ? 'RANDOM_ID_DUPLICATE' : (r?._ ?? typeof r) + ' [' + (r?.updates ?? (r?.update ? [r.update] : [])).map((u: any) => u?._).join(',') + ']';
 
 /**
  * Not confirmed in the channel: the staged Saved Messages copy stays, nothing is marked sent, the next try comes after
@@ -322,6 +335,8 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
     const t = textParams(run, p);
     const asMedia = !manual && !!p.file;
     let ids: (number | null)[] | null = null;
+    let lastReply = '';
+    console.log('🪞 [Mirror] post ' + row.tg_message_id + ' (build ' + MIRROR_BUILD + ', unconf=' + !!prog.unconf + ', fwd_at=' + prog.fwd_at + ')');
     // an earlier try may have reached the channel without us learning its id: look there before sending again
     if (prog.unconf && prog.fwd_at !== undefined) {
       const found = await findPosted(run, { since: prog.fwd_at, count: 1, media: asMedia, text: t.message });
@@ -330,8 +345,10 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
         ids = found;
         if (prog.self_ids) await deleteSelf(run, prog.self_ids);
       } else {
-        prog.random_id = randomLong(); // not there: a new send, a new random_id
+        // not there: a new send with a NEW random_id (the old one may already be burnt → RANDOM_ID_DUPLICATE) and a fresh fwd_at
+        prog.random_id = randomLong();
         prog.unconf = false;
+        delete prog.fwd_at;
       }
     }
     if (!ids) {
@@ -374,9 +391,11 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
         }
         const r = await forwardToChannel(run, prog.self_ids, [prog.random_id]);
         ids = r === null ? [null] : sentIds(r, [prog.random_id]);
+        if (typeof ids[0] !== 'number') lastReply = replyShape(r);
       }
       if (typeof ids[0] !== 'number') {
         // no id in the answer: only the channel itself can tell whether it is there
+        console.warn('⚠️ [Mirror] ' + row.tg_message_id + ': answer without a message id: ' + lastReply);
         const found = await findPosted(run, { since: prog.fwd_at!, count: 1, media: asMedia && !manual, text: t.message });
         if (!found) {
           await unconfirmed(run, row, prog, p);
@@ -387,6 +406,12 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
       }
       if (prog.self_ids) await deleteSelf(run, prog.self_ids); // only now that the channel copy is confirmed
     }
+    // never «sent» without a channel message id (a post whose id is unknown is not proven to exist)
+    if (!ids.some((x) => typeof x === 'number')) {
+      await unconfirmed(run, row, prog, p);
+      return;
+    }
+    prog.unconf = false;
     delete prog.upload;
     await db.save(row.id, { status: 'sent', eitaa_msg_ids: JSON.stringify(ids), progress: JSON.stringify(prog), lease_until: 0, error: null }, nowMs(run));
     if (manual) await tellOwner(run, manualNotice(p, manual, true), { deleteId: ids[0] ? row.id : undefined });
@@ -561,6 +586,7 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
       } else {
         album.random_ids = album.random_ids.map(() => randomLong());
         lp.unconf = false;
+        delete lp.fwd_at;
       }
     }
     let r;
@@ -598,6 +624,7 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
     let ids: (number | null)[] = pre ?? (r === undefined ? [] : r === null ? album.random_ids.map(() => null) : sentIds(r, album.random_ids));
     if (!pre && (album.items.length || r !== undefined) && !ids.some((x) => typeof x === 'number')) {
       lp.fwd_at ??= nowSec(run);
+      console.warn('⚠️ [Mirror] album ' + leader.tg_message_id + ': answer without message ids: ' + replyShape(r === undefined ? {} : r));
       const found = await findPosted(run, spec(lp.fwd_at));
       if (!found) {
         if (await unconfirmed(run, leader, lp, payloads.get(leader.id)!)) {
