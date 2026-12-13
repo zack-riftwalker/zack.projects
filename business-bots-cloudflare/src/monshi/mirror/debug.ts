@@ -6,7 +6,8 @@
 import type { MonshiApp } from '../../apps';
 import { call, randomLong, UPLOAD_ENDPOINTS } from '../eitaa/client';
 import type { EitaaSession } from '../eitaa/session';
-import { md5Hex, sentIds, storedMedia } from './transform';
+import { matchHistory, md5Hex, sentIds, storedMedia } from './transform';
+import { eitaaInputChannel, eitaaPeer, type EitaaChannel } from './config';
 import { docMedia, zipOne } from './docs';
 
 const API_HOST = 'https://hasan.eitaa.ir/eitaa/';
@@ -316,4 +317,62 @@ export async function runMirrorDebug(app: MonshiApp, s: EitaaSession, mode: Debu
   }
   if (sent.length) deleted = await call(app, s, 'messages.deleteMessages', { flags: 1, id: sent }).then(() => true, () => false);
   return { host, results, deleted };
+}
+
+/**
+ * /mirror_debug fwd: stages a tiny test photo in Saved Messages, then tries each way into the CHANNEL — forward with
+ * drop_author, plain forward, direct sendMedia of the staged media — reporting each answer and whether the message
+ * really appeared (channel history). Whatever lands in the channel is deleted again, and so is the staged copy.
+ */
+export async function runFwdDebug(app: MonshiApp, s: EitaaSession, ch: EitaaChannel): Promise<{ results: VariantResult[]; cleaned: boolean }> {
+  const results: VariantResult[] = [];
+  const host = UPLOAD_ENDPOINTS[Math.floor(Math.random() * UPLOAD_ENDPOINTS.length)];
+  const staged = await tryOnce(app, s, VARIANTS[0], host);
+  if (!staged.ok || !staged.msgId) return { results: [{ name: 'staging in Saved Messages', ok: false, detail: staged.detail }], cleaned: true };
+  results.push({ name: 'staging in Saved Messages', ok: true, detail: staged.detail });
+  const peer = eitaaPeer(ch);
+  const since = Math.floor(app.apps.now().getTime() / 1000) - 30;
+  const landed: number[] = [];
+  const reply = (r: any): string => (r === null ? 'RANDOM_ID_DUPLICATE' : short(r) + ' [' + (r?.updates ?? (r?.update ? [r.update] : [])).map((u: any) => u?._).join(',') + ']');
+  const ways: { name: string; run: (rid: string) => Promise<any> }[] = [
+    { name: 'A: forwardMessages + drop_author', run: (rid) => call(app, s, 'messages.forwardMessages', { flags: 1 << 11, from_peer: { _: 'inputPeerSelf' }, id: [staged.msgId!], random_id: [rid], to_peer: peer }) },
+    { name: 'B: forwardMessages (with author)', run: (rid) => call(app, s, 'messages.forwardMessages', { flags: 0, from_peer: { _: 'inputPeerSelf' }, id: [staged.msgId!], random_id: [rid], to_peer: peer }) },
+    {
+      name: 'C: sendMedia of the staged media straight to the channel',
+      run: async (rid) => {
+        const h = await call(app, s, 'messages.getMessages', { id: [{ _: 'inputMessageID', id: staged.msgId! }] });
+        const media = storedMedia((h?.messages ?? []).find((m: any) => m?.id === staged.msgId)?.media);
+        if (!media) throw new Error('staged copy has no media (' + short(h) + ')');
+        return call(app, s, 'messages.sendMedia', { flags: 0, peer, media, message: '🧪 mirror_debug', random_id: rid });
+      },
+    },
+  ];
+  for (const w of ways) {
+    if (app.apps.budget.remaining() < 6) {
+      results.push({ name: w.name, ok: false, detail: 'skipped (out of this request\'s call budget)' });
+      continue;
+    }
+    const rid = randomLong();
+    try {
+      const r = await w.run(rid);
+      let ids = sentIds(r, [rid]).filter((x): x is number => typeof x === 'number');
+      let how = 'id from the answer';
+      if (!ids.length) {
+        const h = await call(app, s, 'messages.getHistory', { peer, offset_id: 0, offset_date: 0, add_offset: 0, limit: 20, max_id: 0, min_id: 0, hash: '0' });
+        ids = matchHistory(h, { since, count: 1, media: true, text: '🧪 mirror_debug' }) ?? [];
+        how = 'found in the channel history';
+      }
+      if (ids.length) landed.push(...ids);
+      results.push({ name: w.name, ok: ids.length > 0, detail: (ids.length ? 'POSTED (' + how + ': ' + ids.join(',') + ') ← ' : 'NOTHING in the channel ← ') + reply(r) });
+      if (ids.length && app.apps.budget.remaining() >= 3) {
+        await call(app, s, 'channels.deleteMessages', { channel: eitaaInputChannel(ch), id: ids }).catch(() => {});
+        landed.length = 0;
+      }
+    } catch (err) {
+      results.push({ name: w.name, ok: false, detail: '✗ ' + short(err) });
+    }
+  }
+  const cleaned = await call(app, s, 'messages.deleteMessages', { flags: 1, id: [staged.msgId] }).then(() => true, () => false);
+  if (landed.length) await call(app, s, 'channels.deleteMessages', { channel: eitaaInputChannel(ch), id: landed }).catch(() => {});
+  return { results, cleaned };
 }

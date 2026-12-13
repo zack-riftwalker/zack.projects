@@ -389,9 +389,22 @@ async function processPost(run: Run, row: MirrorRow, claimed = false): Promise<v
           prog.fwd_at = nowSec(run);
           await db.save(row.id, { progress: JSON.stringify(prog) }, nowMs(run));
         }
-        const r = await forwardToChannel(run, prog.self_ids, [prog.random_id]);
-        ids = r === null ? [null] : sentIds(r, [prog.random_id]);
-        if (typeof ids[0] !== 'number') lastReply = replyShape(r);
+        const selfId = prog.self_ids[0];
+        const d = await deliverStaged(run, {
+          label: 'post ' + row.tg_message_id, selfIds: prog.self_ids, rids: [prog.random_id],
+          media: async (rids) => send(run, 'messages.sendMedia', { ...base, random_id: rids[0], media: await stagedMedia(run, selfId) }),
+          verify: () => findPosted(run, { since: prog.fwd_at!, count: 1, media: true, text: t.message }),
+          onFallback: async () => {
+            prog.unconf = true;
+            await db.save(row.id, { progress: JSON.stringify(prog) }, nowMs(run));
+          },
+        });
+        if (!d) {
+          await unconfirmed(run, row, prog, p);
+          return;
+        }
+        prog.random_id = d.rids[0];
+        ids = d.ids;
       }
       if (typeof ids[0] !== 'number') {
         // no id in the answer: only the channel itself can tell whether it is there
@@ -456,27 +469,103 @@ const DROP_AUTHOR = 1 << 11;
 export const K_NO_DROP_AUTHOR = 'mirror_no_drop_author';
 const NOT_A_FLAG_PROBLEM = /FLOOD_WAIT|Timeout|AbortError|NetworkError|network connection|fetch failed|HTTP 5\d\d|RANDOM_ID/;
 
+/** The ways a staged copy gets into the channel; after a way that gave no channel message (verified), the next one is tried. */
+export type Way = 'fwd_drop' | 'fwd' | 'media';
+export const K_FWD_WAY = 'mirror_fwd_way';
+const WAY_ORDER: Way[] = ['fwd_drop', 'fwd', 'media'];
+const WAY_FA: Record<Way, string> = { fwd_drop: 'فوروارد بدون نام فرستنده', fwd: 'فوروارد', media: 'ارسال مستقیم رسانه' };
+
+/** The way that last worked first, then the others in the default order. */
+export async function wayOrder(app: MonshiApp): Promise<Way[]> {
+  const saved = await app.ctx.getState(K_FWD_WAY);
+  const noDrop = (await app.ctx.getState(K_NO_DROP_AUTHOR)) === '1';
+  const first: Way = (WAY_ORDER as string[]).includes(saved ?? '') ? (saved as Way) : noDrop ? 'fwd' : 'fwd_drop';
+  return [first, ...WAY_ORDER.filter((w) => w !== first)];
+}
+
+interface Delivery {
+  label: string;
+  selfIds: number[];
+  /** random ids of the first way (stored in the row: a lost answer retried → RANDOM_ID_DUPLICATE); later ways use new ones */
+  rids: string[];
+  /** way «media»: sendMedia/sendMultiMedia of the staged media straight to the channel */
+  media: (rids: string[]) => Promise<any | null>;
+  /** looks for our message(s) in the channel's latest ones */
+  verify: () => Promise<number[] | null>;
+  /** called before the 2nd+ way: the first may still land, so the row must verify before any retry */
+  onFallback: () => Promise<void>;
+}
+
+/** Errors that end the whole attempt (another way would not help, or the caller handles them). */
+const ATTEMPT_ERRORS = /FLOOD_WAIT|Timeout|AbortError|NetworkError|network connection|fetch failed|^HTTP|MESSAGE_ID_INVALID|MESSAGE_EMPTY|MESSAGE_IDS_EMPTY/;
+
 /**
- * Forwards staged Saved Messages copies to the channel (one call: an album stays an album), with drop_author so no
- * «forwarded from» header shows. random_ids are stored before the call: a retry can't post twice. If Eitaa refuses
- * drop_author it is forwarded without it from then on, and the owner is told once.
+ * Gets the staged copies into the channel: tries the ways (the one that last worked first), each time verifying in the
+ * channel's history whether it really created the message — and only then moving on, so nothing is posted twice.
+ * Null = no way produced a confirmed channel message (the staged copies are kept).
  */
-async function forwardToChannel(run: Run, selfIds: number[], randomIds: string[]): Promise<any | null> {
-  const noDrop = (await run.app.ctx.getState(K_NO_DROP_AUTHOR)) === '1';
-  const params = (flags: number) => ({ flags, from_peer: SELF, id: selfIds, random_id: randomIds, to_peer: eitaaPeer(run.cfg.eitaa!) });
-  console.log('↪️ [Mirror] forward ' + selfIds.join(',') + ' → channel' + (noDrop ? ' (with author)' : ''));
-  try {
-    return await send(run, 'messages.forwardMessages', params(noDrop ? 0 : DROP_AUTHOR));
-  } catch (err) {
-    const reason = errText(err);
-    // only an RPC refusal (an error code) can be about the flag; network trouble, floods and channel errors are not
-    if (noDrop || !/^[A-Z][A-Z0-9_]{3,}/.test(reason) || /^HTTP/.test(reason) || NOT_A_FLAG_PROBLEM.test(reason) || PERMANENT.test(reason)) throw err;
-    console.warn('⚠️ [Mirror] forward with drop_author refused (' + reason + '), forwarding without it');
-    const r = await send(run, 'messages.forwardMessages', params(0));
-    await run.app.ctx.setState(K_NO_DROP_AUTHOR, '1');
-    await tellOwner(run, 'ℹ️ ایتا «فوروارد بدون نام فرستنده» را قبول نکرد (' + reason + ')؛ از این به بعد پست‌های عکس/فایل در کانال ایتا با برچسب «فوروارد شده» منتشر می‌شوند.');
-    return r;
+async function deliverStaged(run: Run, d: Delivery): Promise<{ ids: number[]; rids: string[]; way: Way } | null> {
+  const order = await wayOrder(run.app);
+  const peer = eitaaPeer(run.cfg.eitaa!);
+  let rids = d.rids;
+  let dropRefused = '';
+  let burnt = false;
+  for (let i = 0; i < order.length; i++) {
+    const way = order[i];
+    if (left(run) < (way === 'media' ? 5 : 3)) {
+      console.warn('⚠️ [Mirror] ' + d.label + ': no budget left for way ' + way + ' (' + left(run) + ')');
+      return null;
+    }
+    if (burnt) {
+      // the previous way may have used up its random ids without posting: new ones, and the row must verify before any retry
+      rids = d.rids.map(() => randomLong());
+      burnt = false;
+      await d.onFallback();
+    }
+    console.log('↪️ [Mirror] ' + d.label + ': way ' + way + (i ? ' (fallback ' + i + ')' : '') + ' — staged ' + d.selfIds.join(','));
+    let r: any;
+    try {
+      r = way === 'media'
+        ? await d.media(rids)
+        : await send(run, 'messages.forwardMessages', { flags: way === 'fwd_drop' ? DROP_AUTHOR : 0, from_peer: SELF, id: d.selfIds, random_id: rids, to_peer: peer });
+    } catch (err) {
+      const reason = errText(err);
+      // only an RPC refusal (an error code) can be about the way; network trouble, floods, channel errors end the attempt
+      if (err instanceof BudgetExceededError || !/^[A-Z][A-Z0-9_]{3,}/.test(reason) || ATTEMPT_ERRORS.test(reason) || PERMANENT.test(reason)) throw err;
+      console.warn('⚠️ [Mirror] ' + d.label + ': way ' + way + ' refused: ' + reason);
+      if (way === 'fwd_drop') dropRefused = reason;
+      continue;
+    }
+    let ids = r === null ? rids.map(() => null) : sentIds(r, rids);
+    if (!ids.some((x) => typeof x === 'number')) {
+      console.warn('⚠️ [Mirror] ' + d.label + ': way ' + way + ' answered without a message id: ' + replyShape(r));
+      const found = await d.verify();
+      if (!found) {
+        console.warn('❌ [Mirror] ' + d.label + ': way ' + way + ' did not post (not in the channel)');
+        burnt = true;
+        continue;
+      }
+      ids = found;
+    }
+    console.log('✅ [Mirror] ' + d.label + ': way ' + way + ' worked → ' + ids.join(','));
+    if ((await run.app.ctx.getState(K_FWD_WAY)) !== way) await run.app.ctx.setState(K_FWD_WAY, way);
+    if (way === 'fwd' && dropRefused) {
+      await run.app.ctx.setState(K_NO_DROP_AUTHOR, '1');
+      await tellOwner(run, 'ℹ️ ایتا «فوروارد بدون نام فرستنده» را قبول نکرد (' + dropRefused + ')؛ از این به بعد پست‌های عکس/فایل در کانال ایتا با برچسب «فوروارد شده» منتشر می‌شوند.');
+    } else if (way === 'media' && i > 0) {
+      await tellOwner(run, 'ℹ️ فوروارد در ایتا جواب نداد؛ این پست با «' + WAY_FA.media + '» منتشر شد و از این به بعد همین روش اول امتحان می‌شود.', { silent: true });
+    }
+    return { ids: ids as number[], rids, way };
   }
+  return null;
+}
+
+/** The media of a staged Saved Messages copy as an inputMedia (1 call). */
+async function stagedMedia(run: Run, selfId: number): Promise<Record<string, unknown>> {
+  const h = await call(run.app, run.s, 'messages.getMessages', { id: [{ _: 'inputMessageID', id: selfId }] });
+  const media = storedMedia((h?.messages ?? []).find((m: any) => m?.id === selfId)?.media);
+  if (!media) throw new EitaaError('staged copy ' + selfId + ' has no media (' + (h?._ ?? '?') + ')');
+  return media;
 }
 
 /** The staged copies are removed from Saved Messages; a failure only warns. */
@@ -589,6 +678,15 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
         delete lp.fwd_at;
       }
     }
+    const singlesFor = (rids: string[]) => album.items.map((id, i) => {
+      const p = payloads.get(id)!;
+      const t = textParams(run, i === 0 && !p.text.trim() && excludedText ? excludedText : p);
+      return { _: 'inputSingleMedia', flags: t.entities ? 1 : 0, media: progs.get(id)!.media, random_id: rids[i], message: t.message, ...(t.entities ? { entities: t.entities } : {}) };
+    });
+    const postSingles = (to: unknown, single: ReturnType<typeof singlesFor>) => single.length === 1
+      ? send(run, 'messages.sendMedia', { flags: single[0].flags ? 8 : 0, peer: to, media: single[0].media, message: single[0].message, random_id: single[0].random_id, ...(single[0].entities ? { entities: single[0].entities } : {}) })
+      : send(run, 'messages.sendMultiMedia', { flags: 0, peer: to, multi_media: single });
+    let delivered: { ids: number[]; rids: string[] } | null = null;
     let r;
     if (pre) {
       // already in the channel
@@ -602,14 +700,7 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
       if (!album.self_ids) {
         // staged in Saved Messages as one album, then forwarded in one call (it stays grouped)
         const selfRids = album.items.map(() => randomLong());
-        const single = album.items.map((id, i) => {
-          const p = payloads.get(id)!;
-          const t = textParams(run, i === 0 && !p.text.trim() && excludedText ? excludedText : p);
-          return { _: 'inputSingleMedia', flags: t.entities ? 1 : 0, media: progs.get(id)!.media, random_id: selfRids[i], message: t.message, ...(t.entities ? { entities: t.entities } : {}) };
-        });
-        const s = single.length === 1
-          ? await send(run, 'messages.sendMedia', { flags: single[0].flags ? 8 : 0, peer: SELF, media: single[0].media, message: single[0].message, random_id: single[0].random_id, ...(single[0].entities ? { entities: single[0].entities } : {}) })
-          : await send(run, 'messages.sendMultiMedia', { flags: 0, peer: SELF, multi_media: single });
+        const s = await postSingles(SELF, singlesFor(selfRids));
         const selfIds = s ? sentIds(s, selfRids) : [];
         if (selfIds.length !== album.items.length || selfIds.some((x) => typeof x !== 'number')) throw new EitaaError('staging: Saved Messages ids unknown (' + (s?._ ?? 'duplicate') + ')');
         album.self_ids = selfIds as number[];
@@ -619,10 +710,26 @@ async function processAlbum(run: Run, first: MirrorRow): Promise<void> {
         lp.fwd_at = nowSec(run);
         await db.save(leader.id, { progress: JSON.stringify(lp) }, nowMs(run));
       }
-      r = await forwardToChannel(run, album.self_ids, album.random_ids);
+      const selfIds = album.self_ids;
+      delivered = await deliverStaged(run, {
+        label: 'album ' + leader.tg_message_id, selfIds, rids: album.random_ids,
+        media: (rids) => postSingles(peer, singlesFor(rids)),
+        verify: () => findPosted(run, spec(lp.fwd_at!)),
+        onFallback: async () => {
+          lp.unconf = true;
+          await db.save(leader.id, { progress: JSON.stringify(lp) }, nowMs(run));
+        },
+      });
+      if (!delivered) {
+        if (await unconfirmed(run, leader, lp, payloads.get(leader.id)!)) {
+          await db.markFailed(group.filter((g) => g.id !== leader.id).map((g) => g.id), 'album failed', nowMs(run));
+        }
+        return;
+      }
+      album.random_ids = delivered.rids;
     }
-    let ids: (number | null)[] = pre ?? (r === undefined ? [] : r === null ? album.random_ids.map(() => null) : sentIds(r, album.random_ids));
-    if (!pre && (album.items.length || r !== undefined) && !ids.some((x) => typeof x === 'number')) {
+    let ids: (number | null)[] = pre ?? delivered?.ids ?? (r === undefined ? [] : r === null ? album.random_ids.map(() => null) : sentIds(r, album.random_ids));
+    if (!pre && !delivered && (album.items.length || r !== undefined) && !ids.some((x) => typeof x === 'number')) {
       lp.fwd_at ??= nowSec(run);
       console.warn('⚠️ [Mirror] album ' + leader.tg_message_id + ': answer without message ids: ' + replyShape(r === undefined ? {} : r));
       const found = await findPosted(run, spec(lp.fwd_at));

@@ -8,7 +8,7 @@ import { call } from '../eitaa/client';
 import { loadSession } from '../eitaa/session';
 import { eitaaInputChannel, K_EITAA, K_ENABLED, K_FLOOD, K_MAP, K_TG, loadMirrorConfig, type EitaaChannel, type TgChannel } from '../mirror/config';
 import { MirrorDb } from '../mirror/db';
-import { runMirrorDebug, type DebugMode } from '../mirror/debug';
+import { runFwdDebug, runMirrorDebug, type DebugMode } from '../mirror/debug';
 import { MAX_LAST, mirrorLast, mirrorOne, parsePostRef } from '../mirror/backfill';
 import { cleanUsername, extractPost, TYPE_FA, type MirrorPayload } from '../mirror/transform';
 import type { MonshiCtx } from '../types';
@@ -253,6 +253,17 @@ export async function cmdMirrorDebug(ctx: MonshiCtx): Promise<void> {
   const s = await loadSession(ctx.app);
   if (!s) return void (await ctx.reply('❌ اول اکانت ایتا را وصل کنید: /eitaa'));
   const arg = commandArgs(ctx)[0];
+  if (arg === 'fwd') {
+    const cfg = await loadMirrorConfig(ctx.app);
+    if (!cfg.eitaa) return void (await ctx.reply('اول کانال ایتا را تنظیم کنید: /mirror_eitaa'));
+    await ctx.reply('🧪 آزمایش روش‌های رسیدن عکس به کانال ایتا (یک عکس آزمایشی به کانال می‌رود و بلافاصله پاک می‌شود)…');
+    const f = await runFwdDebug(ctx.app, s, cfg.eitaa);
+    return void (await ctx.reply(
+      '🧪 نتیجه‌ی آزمایش فوروارد/ارسال به کانال\n\n' + f.results.map((x) => (x.ok ? '✅ ' : '❌ ') + x.name + '\n   ' + x.detail).join('\n') +
+      '\n\n' + (f.cleaned ? 'پیام آزمایشی Saved Messages پاک شد.' : '⚠️ پیام آزمایشی Saved Messages پاک نشد؛ دستی پاکش کنید.') + '\nاین پیام را برای پشتیبانی/توسعه‌دهنده بفرستید.',
+      { link_preview_options: { is_disabled: true } },
+    ));
+  }
   const mode: DebugMode = arg === 'hosts' ? 'hosts' : arg === 'html2' ? 'html2' : arg === 'html3' ? 'html3' : arg === 'doc' || arg === 'html' ? 'doc' : 'sizes';
   await ctx.reply('🧪 آزمایش ارسال ' + (mode === 'doc' || mode === 'html2' || mode === 'html3' ? 'فایل (سند)' : 'عکس') + ' به Saved Messages ایتای خودتان (عمومی نیست)…');
   const r = await runMirrorDebug(ctx.app, s, mode);

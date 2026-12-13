@@ -1422,6 +1422,15 @@ describe('mirror: a post is only «sent» once the channel shows it', () => {
     e.respond('messages.sendMedia', sentReply(e, 7000));
   };
   const nullForward = (e: E) => e.respond('messages.forwardMessages', { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 0 });
+  /** a whole chain that posts nothing: drop_author forward + plain forward (no message created, history empty), direct media refused */
+  const failedChain = (e: E, verifyFirst = false) => {
+    if (verifyFirst) e.respond('messages.getHistory', history([]));
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    e.respond('messages.getMessages', { _: 'rpc_error', error_code: 400, error_message: 'LOCATION_INVALID' });
+  };
 
   it('a forward answered without ids: the channel history is read and its id is recorded; then the staged copy is deleted', async () => {
     const { t, e } = await setup();
@@ -1439,23 +1448,24 @@ describe('mirror: a post is only «sent» once the channel shows it', () => {
     const { t, e } = await setup();
     await t.send('monshi', post(PHOTO));
     stageOnly(e);
-    nullForward(e);
-    e.respond('messages.getHistory', history([]));
+    failedChain(e);
     const t0 = Date.now();
     await work(t, t0);
     expect(rows(t)[0]).toMatchObject({ status: 'sending', attempts: 1, error: 'not confirmed in the channel' });
     expect(e.methods()).not.toContain('messages.deleteMessages');
+    expect(e.methods().filter((m) => m === 'messages.forwardMessages')).toHaveLength(2); // drop_author, then plain: the whole chain in one attempt
     const first = decodeCall(e.calls.find((c) => c.method === 'messages.forwardMessages')!);
     await work(t, t0 + 30_000); // backing off: nothing happens
-    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(1);
+    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(2);
     // retry 1: still absent → forwards the same staged copy again with a new random_id; the answer carries the id now
+    e.respond('messages.getHistory', history([]));
     e.respond('messages.forwardMessages', sentReply(e, 91));
     e.respond('messages.deleteMessages', AFFECTED);
     await work(t, t0 + 61_000);
     const fw = e.calls.filter((c) => c.method === 'messages.forwardMessages').map(decodeCall);
-    expect(fw).toHaveLength(2);
-    expect(fw[1].id).toEqual([7000]);
-    expect(fw[1].random_id).not.toEqual(first.random_id);
+    expect(fw).toHaveLength(3);
+    expect(fw[2].id).toEqual([7000]);
+    expect(fw[2].random_id).not.toEqual(first.random_id);
     expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[91]' });
     expect(e.methods().filter((m) => m === 'messages.deleteMessages')).toHaveLength(1);
   });
@@ -1464,14 +1474,13 @@ describe('mirror: a post is only «sent» once the channel shows it', () => {
     const { t, e } = await setup();
     await t.send('monshi', post(PHOTO));
     stageOnly(e);
-    nullForward(e);
-    e.respond('messages.getHistory', history([]));
+    failedChain(e);
     const t0 = Date.now();
     await work(t, t0);
     e.respond('messages.getHistory', history([chMsg(120, { message: 'کپشن عکس', media: PHOTO_MEDIA })]));
     e.respond('messages.deleteMessages', AFFECTED);
     await work(t, t0 + 61_000);
-    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(1);
+    expect(e.calls.filter((c) => c.method === 'messages.forwardMessages')).toHaveLength(2); // none in the retry
     expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[120]' });
   });
 
@@ -1488,13 +1497,12 @@ describe('mirror: a post is only «sent» once the channel shows it', () => {
     const { t, e } = await setup();
     await t.send('monshi', post({ ...PHOTO, message_id: 715 }));
     stageOnly(e);
-    nullForward(e);
-    e.respond('messages.getHistory', history([]));
+    failedChain(e);
     let at = Date.now();
     await work(t, at);
     for (let i = 0; i < 4; i++) {
       at += 6 * 60_000;
-      nullForward(e);
+      failedChain(e, true);
       await work(t, at);
     }
     expect(rows(t)[0]).toMatchObject({ status: 'failed', attempts: 5 });
@@ -1544,5 +1552,62 @@ describe('mirror: a post is only «sent» once the channel shows it', () => {
     const fw = decodeCall(e.calls.find((c) => c.method === 'messages.forwardMessages')!);
     expect(fw.random_id).toEqual([prog.random_id]);
     expect(fw.random_id).not.toContain('OLD');
+  });
+
+  it('forward ignored by Eitaa → plain forward, then direct sendMedia of the staged media; the way that worked is tried first next time', async () => {
+    const { t, e } = await setup();
+    await t.send('monshi', post(PHOTO));
+    stageOnly(e);
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    const photo = { _: 'photo', flags: 0, id: '11', access_hash: '22', file_reference: new Uint8Array([1, 2, 3]), date: 1, sizes: [], dc_id: 2 };
+    e.respond('messages.getMessages', { _: 'messages.messages', messages: [{ _: 'message', flags: 1 << 9, id: 7000, peer_id: { _: 'peerUser', user_id: '69152770' }, date: 1, message: 'کپشن عکس', media: { _: 'messageMediaPhoto', flags: 1, photo } }], chats: [], users: [] });
+    e.respond('messages.sendMedia', sentReply(e, 640));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t);
+    expect(rows(t)[0]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[640]' });
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'messages.forwardMessages', 'messages.getHistory', 'messages.forwardMessages', 'messages.getHistory',
+      'messages.getMessages', 'messages.sendMedia', 'messages.deleteMessages']);
+    const direct = decodeCall(e.calls.at(-2)!);
+    expect(direct.peer).toMatchObject({ _: 'inputPeerChannel' });
+    expect(direct.media).toMatchObject({ _: 'inputMediaPhoto', id: { id: '11', access_hash: '22' } });
+    expect(direct.message).toBe('کپشن عکس');
+    // the next photo starts with the way that worked
+    e.calls.length = 0;
+    await t.send('monshi', post({ ...PHOTO, caption: 'دوم' }));
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 7010));
+    e.respond('messages.getMessages', { _: 'messages.messages', messages: [{ _: 'message', flags: 1 << 9, id: 7010, peer_id: { _: 'peerUser', user_id: '69152770' }, date: 1, message: 'دوم', media: { _: 'messageMediaPhoto', flags: 1, photo } }], chats: [], users: [] });
+    e.respond('messages.sendMedia', sentReply(e, 641));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await work(t);
+    expect(e.methods()).toEqual(['upload.saveFilePart', 'messages.sendMedia', 'messages.getMessages', 'messages.sendMedia', 'messages.deleteMessages']);
+    expect(rows(t)[1]).toMatchObject({ status: 'sent', eitaa_msg_ids: '[641]' });
+  });
+
+  it('/mirror_debug fwd: stages a test photo, tries A/B/C against the channel, reports each and deletes what landed', async () => {
+    const { t, e } = await setup();
+    e.respond('upload.saveFilePart', OK);
+    e.respond('messages.sendMedia', sentReply(e, 7000));
+    nullForward(e);
+    e.respond('messages.getHistory', history([]));
+    e.respond('messages.forwardMessages', sentReply(e, 450));
+    e.respond('channels.deleteMessages', AFFECTED);
+    const photo = { _: 'photo', flags: 0, id: '11', access_hash: '22', file_reference: new Uint8Array([1]), date: 1, sizes: [], dc_id: 2 };
+    e.respond('messages.getMessages', { _: 'messages.messages', messages: [{ _: 'message', flags: 1 << 9, id: 7000, peer_id: { _: 'peerUser', user_id: '69152770' }, date: 1, message: '', media: { _: 'messageMediaPhoto', flags: 1, photo } }], chats: [], users: [] });
+    e.respond('messages.sendMedia', { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 0 });
+    e.respond('messages.getHistory', history([]));
+    e.respond('messages.deleteMessages', AFFECTED);
+    await t.send('monshi', textUpdate(OWNER, '/mirror_debug fwd'));
+    const out = ownerTexts(t).at(-1)!;
+    expect(out).toContain('❌ A: forwardMessages + drop_author');
+    expect(out).toContain('NOTHING in the channel');
+    expect(out).toContain('✅ B: forwardMessages (with author)');
+    expect(out).toContain('POSTED');
+    expect(out).toContain('❌ C: sendMedia');
+    expect(e.methods()).toContain('channels.deleteMessages');
+    expect(e.methods().at(-1)).toBe('messages.deleteMessages');
   });
 });
