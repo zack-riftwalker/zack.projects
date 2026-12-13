@@ -21,7 +21,7 @@ describe('✉️ پیام از طرف ربات on the warranty claim (review sho
     delivered(t);
     await press(t, 'warranty_claim_1', CUSTOMER);
     const claim = t.tg.of('sendMessage', ADMIN.id).find((c) => c.payload.text?.includes('درخواست گارانتی'))!;
-    expect(claim.payload.reply_markup.inline_keyboard[0][1].callback_data).toBe('fo_msg_1');
+    expect(claim.payload.reply_markup.inline_keyboard.flat()[1].callback_data).toBe('fo_msg_1');
 
     await press(t, 'fo_msg_1');
     expect(t.tg.texts(ADMIN.id).at(-1)).toContain('سفارش #1');

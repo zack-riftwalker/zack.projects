@@ -94,7 +94,7 @@ describe('open orders list (/orders, panel button)', () => {
     expect(msg.text).toContain('#1</b> — Gemini Pro');
     expect(msg.text).toContain('@ali_user');
     expect(msg.text).toContain('<code>2002</code>');
-    expect(msg.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data)).toEqual(['oo_noop', 'oo_dlv_1', 'oo_cx_1']);
+    expect(msg.reply_markup.inline_keyboard.flat().slice(0, 3).map((b: any) => b.callback_data)).toEqual(['oo_noop', 'oo_dlv_1', 'oo_cx_1']);
 
     t.tg.reset();
     await t.send('store', textUpdate(ADMIN, '📦 سفارش‌های در حال انجام'));
@@ -111,7 +111,7 @@ describe('open orders list (/orders, panel button)', () => {
     await buyAndConfirm(t);
     await t.send('store', callbackUpdate(ADMIN, 'oo_cx_1', { text: '⏰ هشدار سفارش معطل!' }));
     expect(storeOrder(t).status).toBe('confirmed');
-    expect(t.tg.of('editMessageReplyMarkup', ADMIN.id).at(-1)!.payload.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data))
+    expect(t.tg.of('editMessageReplyMarkup', ADMIN.id).at(-1)!.payload.reply_markup.inline_keyboard.flat().map((b: any) => b.callback_data))
       .toEqual(['oo_cxok_1', 'oo_back_1']);
 
     await t.send('store', callbackUpdate(ADMIN, 'oo_cxok_1', { text: '⏰ هشدار سفارش معطل!' }));

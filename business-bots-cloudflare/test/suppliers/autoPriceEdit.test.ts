@@ -31,7 +31,7 @@ describe('typing a price on an option with automatic pricing (review finding)', 
     expect(row(t, pid)).toEqual({ price: 920000, pricing_mode: 'auto' });
     expect(t.tg.texts(ADMIN.id).at(-1)).toBe('این گزینه قیمت خودکار دارد. قیمت ثابت شود؟');
     expect(callbackDataOf(lastSent(t))).toEqual(['cprod_edit_fixp_yes', 'cprod_edit_fixp_no']);
-    const buttons = lastSent(t).reply_markup.inline_keyboard[0].map((b: any) => b.text);
+    const buttons = lastSent(t).reply_markup.inline_keyboard.flat().map((b: any) => b.text);
     expect(buttons).toEqual(['✅ بله، قیمت ثابت', '❌ انصراف']);
 
     await press(t, 'cprod_edit_fixp_yes');

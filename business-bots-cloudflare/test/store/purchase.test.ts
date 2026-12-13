@@ -59,7 +59,7 @@ describe('store: purchase flow', () => {
     const copies = t.tg.of('copyMessage');
     expect(copies.map((c) => c.payload.chat_id)).toEqual([ADMIN.id, ADMIN2.id]);
     expect(copies[0].payload.caption).toContain('🧾 رسید پرداخت جدید');
-    expect(copies[0].payload.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data)).toEqual(['order_confirm_1', 'order_reject_1']);
+    expect(copies[0].payload.reply_markup.inline_keyboard.flat().map((b: any) => b.callback_data)).toEqual(['order_confirm_1', 'order_reject_1']);
     expect(t.tg.texts(CUSTOMER.id).at(-1)).toContain('رسید شما دریافت شد');
     expect(one(t.storeDb, 'SELECT status, receipt_file_id, receipt_type, price FROM orders')).toEqual({ status: 'pending', receipt_file_id: 'photo-large', receipt_type: 'photo', price: 500000 });
   });

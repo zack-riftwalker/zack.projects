@@ -50,7 +50,7 @@ describe('reject reasons', () => {
     await buy(t, pid);
     await t.send('store', rejectBtn(1));
     await t.send('store', reasonBtn(1, 'back'));
-    const kb = t.tg.of('editMessageReplyMarkup').at(-1)!.payload.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data);
+    const kb = t.tg.of('editMessageReplyMarkup').at(-1)!.payload.reply_markup.inline_keyboard.flat().map((b: any) => b.callback_data);
     expect(kb).toEqual(['order_confirm_1', 'order_reject_1']);
   });
 

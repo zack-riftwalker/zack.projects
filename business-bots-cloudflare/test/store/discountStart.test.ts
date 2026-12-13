@@ -80,7 +80,7 @@ describe('discount start time: admin', () => {
     await addUntilStartQuestion(t);
     const ask = t.tg.of('sendMessage', ADMIN.id).at(-1)!.payload;
     expect(ask.text).toBe('⏰ کد از چه زمانی فعال شود؟');
-    expect(ask.reply_markup.inline_keyboard[0].map((b: any) => b.text)).toEqual(['▶️ از همین الان', '⏰ زمان مشخص']);
+    expect(ask.reply_markup.inline_keyboard.flat().slice(0, 2).map((b: any) => b.text)).toEqual(['▶️ از همین الان', '⏰ زمان مشخص']);
     await t.send('store', callbackUpdate(ADMIN, 'disc_start_now'));
     expect(one(t.storeDb, 'SELECT starts_at FROM discount_codes').starts_at).toBeNull();
     expect(t.tg.texts(ADMIN.id).at(-1)).toContain('▶️ شروع: از ابتدا');

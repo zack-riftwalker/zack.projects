@@ -30,8 +30,8 @@ describe('unanswered questions with the owner\'s own reply', () => {
     await ownerReplies(t, 'بله، ارسال به سراسر کشور داریم');
     const view = await unanswered(t);
     expect(view.text).toContain('💬 ارسال دارید؟\n🧑 جواب خودت: «بله، ارسال به سراسر کشور داریم»');
-    expect(view.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data)).toEqual(['utofaq:1', 'utofaq_own:1']);
-    expect(view.reply_markup.inline_keyboard[0][1].text).toBe('⚡️ FAQ با جواب خودم (#1)');
+    expect(view.reply_markup.inline_keyboard.flat().map((b: any) => b.callback_data)).toEqual(['utofaq:1', 'utofaq_own:1']);
+    expect(view.reply_markup.inline_keyboard.flat()[1].text).toBe('⚡️ FAQ با جواب خودم (#1)');
   });
 
   it('without an owner reply the view is exactly as before', async () => {
@@ -161,8 +161,8 @@ describe('cost', () => {
     }
     budgets.length = 0;
     const view = await unanswered(t);
-    expect(view.reply_markup.inline_keyboard).toHaveLength(10);
-    expect(view.reply_markup.inline_keyboard.every((r: any) => r.length === 2)).toBe(true);
+    expect(view.reply_markup.inline_keyboard).toHaveLength(20); // long «FAQ با جواب خودم» no longer fits beside the first button → 1+1 (auto re-layout)
+    expect(view.reply_markup.inline_keyboard.every((r: any) => r.length === 1)).toBe(true);
     expect(budgets.at(-1)!.used).toBeLessThanOrEqual(25);
   });
 

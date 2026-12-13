@@ -131,8 +131,8 @@ describe('subscriptions & warranty', () => {
     const m = t.tg.of('sendMessage', CUSTOMER.id).at(-1)!.payload;
     expect(m.text).toContain('📦 *GPT Plus*');
     expect(m.text).toContain('🛡 گارانتی: فعال تا');
-    expect(m.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data)).toEqual(['warranty_claim_1', 'renew_' + pid]);
-    expect(m.reply_markup.inline_keyboard.slice(1).flat().map((b: any) => b.callback_data)).toEqual(['ui_menu_subs', 'ui_menu_home']);
+    expect(m.reply_markup.inline_keyboard.flat().slice(0, 2).map((b: any) => b.callback_data)).toEqual(['warranty_claim_1', 'renew_' + pid]);
+    expect(m.reply_markup.inline_keyboard.flat().slice(2).map((b: any) => b.callback_data)).toEqual(['ui_menu_subs', 'ui_menu_home']);
   });
 
   it('no delivered orders → friendly empty message', async () => {
