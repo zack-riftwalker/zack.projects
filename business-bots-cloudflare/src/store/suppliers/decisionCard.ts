@@ -2,6 +2,7 @@ import type { StoreApp } from '../../apps';
 import { Markup, type InlineButton } from '../../lib/markup';
 import { formatJalaliDateTime, tehranDateTime } from '../../lib/time';
 import type { Order } from '../db';
+import { warrantyTag } from '../warranty';
 import { customerContactRow, customerRefHtml } from '../customerRef';
 import { escapeHtml, formatPrice } from '../utils';
 import type { SupplierOrderRow } from './types';
@@ -171,7 +172,7 @@ export async function buildDecisionCard(app: StoreApp, orderId: number, opts: Ca
   const lines = [
     opts.header ?? '⏸ سفارش #' + o.id + ' — نیازمند تصمیم',
     customerRefHtml({ id: o.customer_telegram_id, name: d.customerName, username: o.customer_username }),
-    '📦 محصول: ' + escapeHtml(o.product_name),
+    '📦 محصول: ' + escapeHtml(o.product_name) + (o.warranty_option_days ? ' · ' + warrantyTag(o.warranty_option_days) : ''),
     '💰 مبلغ پرداختی: ' + formatPrice(o.price) + ' تومان | 🕒 تأیید: ' + (o.decided_at ? formatJalaliDateTime(o.decided_at) : '—'),
     ...(o.needs_action_reason ? ['📝 دلیل: ' + reasonText(o.needs_action_reason, d)] : []),
   ];
@@ -227,7 +228,7 @@ export async function buildOrderCard(app: StoreApp, orderId: number): Promise<{ 
   const lines = [
     '📄 <b>سفارش #' + o.id + '</b> — ' + (STATUS_FA[o.status] ?? o.status),
     customerRefHtml({ id: o.customer_telegram_id, name: d.customerName, username: o.customer_username }),
-    '📦 محصول: ' + escapeHtml(o.product_name),
+    '📦 محصول: ' + escapeHtml(o.product_name) + (o.warranty_option_days ? ' · ' + warrantyTag(o.warranty_option_days) : ''),
     '💰 مبلغ: ' + formatPrice(o.price) + ' تومان | 🕒 ثبت: ' + formatJalaliDateTime(o.created_at),
     '🚚 تحویل: ' + (o.fulfillment ? FULFILLMENT_FA[o.fulfillment] ?? o.fulfillment : 'روش قدیمی (ربات منشی / دستی)'),
   ];

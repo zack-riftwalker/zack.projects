@@ -2,10 +2,11 @@ import type { Api } from 'grammy';
 import { Markup } from '../../lib/markup';
 import { formatPrice } from '../utils';
 import { formatJalaliDateTime } from '../../lib/time';
+import { warrantyTag } from '../warranty';
 
 export function buildReceiptCaption({ customer, order, duplicateOf, history, priceNow, termsAcceptedAt }: {
   customer: { id: number; firstName?: string; username?: string | null };
-  order: { productName: string; price: number };
+  order: { productName: string; price: number; /** the chosen warranty option's days (round 9) */ warrantyDays?: number | null };
   /** an earlier order that used the very same receipt file */
   duplicateOf?: { id: number; status: string; customerId: number } | null;
   /** the customer's confirmed-purchase count so far (null = unknown, no line) */
@@ -24,6 +25,7 @@ export function buildReceiptCaption({ customer, order, duplicateOf, history, pri
     '📦 محصول: ' + order.productName,
     '💰 قیمت: ' + formatPrice(order.price) + ' تومان',
   ];
+  if (order.warrantyDays) lines.push(warrantyTag(order.warrantyDays));
   if (termsAcceptedAt) lines.push('📜 شرایط را پذیرفته: ' + formatJalaliDateTime(termsAcceptedAt));
   if (history !== undefined && history !== null) {
     lines.push(history > 0 ? '🧾 سابقه: ' + history + ' خرید تأییدشده' : '🆕 اولین خرید این مشتری');

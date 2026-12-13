@@ -140,12 +140,65 @@ const S = {
   filter: 'all',
   query: '',
   stack: [{ v: 'home' }],
+  warranty: null, // { productId, id|null } — the warranty option picked on a product page (null id = «بدون گارانتی»)
   checkout: null, // { product, card, acceptedText, acceptToken }
   upload: null, // { blob, url, name }
   result: null,
 };
 const current = () => S.stack[S.stack.length - 1];
 const productById = (id) => S.catalog?.products.find((p) => p.id === Number(id));
+
+// ─── warranty options ──────────────────────────────────────────────────────
+/** the option currently chosen for p (null = «بدون گارانتی»): the picked one, else the recommended one, else none */
+function warrantyOf(p) {
+  const list = p.warranties ?? [];
+  if (!list.length) return null;
+  if (S.warranty && S.warranty.productId === p.id) {
+    if (S.warranty.id === null) return null;
+    const found = list.find((w) => w.id === S.warranty.id);
+    if (found) return found;
+  }
+  return list.find((w) => w.recommended) ?? null;
+}
+const totalOf = (p) => warrantyOf(p)?.price ?? p.price;
+const wDays = (d) => (d === 1 ? '۲۴ ساعت' : `${fa(d)} روز`);
+const wTitle = (d) => `${wDays(d)} گارانتی`;
+const wLine = (d) => `تعویض رایگان تا ${wDays(d)}`;
+const WARRANTY_GUIDE = 'ℹ️ اگر اکانت در مدت گارانتی مشکل پیدا کند، رایگان عوض می‌شود.';
+const buyLabel = (p) => (p.warranties?.length ? `خرید — ${fa(totalOf(p))} تومان` : AGREE_BUTTON);
+
+function warrantyCards(p) {
+  const sel = warrantyOf(p);
+  const row = (key, title, line, price, on, rec) => `<button class="wopt glass press${on ? ' on' : ''}" role="radio" aria-checked="${on}" data-w="${key}">
+      <i class="dot" aria-hidden="true"></i>
+      <span class="wt"><b>${esc(title)}${rec ? ' <span class="badge sale">⭐ پیشنهادی</span>' : ''}</b><small>${esc(line)}</small></span>
+      <span class="wp">${fa(price)}<small>تومان</small></span>
+    </button>`;
+  return `<section class="wopts" aria-label="انتخاب گارانتی"><div class="wh">🛡 گارانتی را انتخاب کنید</div>
+    <div class="wlist" role="radiogroup">
+      ${row('0', 'بدون گارانتی', 'بدون تعویض پس از تحویل', p.price, !sel, false)}
+      ${p.warranties.map((w) => row(w.id, wTitle(w.days), wLine(w.days), w.price, sel?.id === w.id, w.recommended)).join('')}
+    </div>
+    <p class="wguide">${esc(WARRANTY_GUIDE)}</p></section>`;
+}
+
+/** the sub-options of a store group (one card on the list, the choice is made here) */
+function optionChips(p) {
+  const sibs = p.group != null ? S.catalog.products.filter((x) => x.group === p.group) : [];
+  if (sibs.length < 2) return '';
+  return `<section class="opts" aria-label="انتخاب نوع"><div class="wh">نوع / مدت را انتخاب کنید</div>
+    <div class="orow" role="radiogroup">${sibs.map((x) => `<button class="opt${x.id === p.id ? ' on' : ''}${x.available ? '' : ' off'}" role="radio" aria-checked="${x.id === p.id}" data-opt="${x.id}">${esc(x.option || x.name)}${x.available ? '' : '<small>ناموجود</small>'}</button>`).join('')}</div></section>`;
+}
+
+/** re-renders the open product sheet in place (a sub-option was picked) */
+function rerenderSheet() {
+  const c = current();
+  const body = $sheet.querySelector('.sheet-body');
+  if (c.v !== 'product' || !body) return;
+  body.innerHTML = viewProduct(c);
+  bind.product(c);
+  body.scrollTop = 0;
+}
 
 function go(v, params = {}) {
   S.stack.push({ v, ...params });
@@ -324,7 +377,7 @@ function filtered() {
 }
 
 function cardHtml(p) {
-  const meta = [p.duration && `⏱ ${p.duration}`, p.warranty && `🛡 گارانتی ${p.warranty}`].filter(Boolean).join('  ·  ');
+  const meta = [p.duration && `⏱ ${p.duration}`, p.warranties?.length ? '🛡 گارانتی اختیاری' : p.warranty && `🛡 گارانتی ${p.warranty}`].filter(Boolean).join('  ·  ');
   const price = p.available
     ? `<span class="price">${fa(p.price)}<small>تومان</small></span>${p.compareAt ? `<span class="was">${fa(p.compareAt)}</span><span class="badge sale">٪${fa(p.discount)} تخفیف</span>` : ''}`
     : '<span class="badge off">ناموجود</span>';
@@ -332,6 +385,21 @@ function cardHtml(p) {
   return `<div class="card-wrap${p.available ? '' : ' off'}"><button class="card glass lens press${p.available ? '' : ' off'}" data-product="${p.id}" aria-label="${esc(p.name)}">
     ${tileHtml(p)}
     <span class="body"><span class="name">${esc(p.name)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}<span class="price-row">${price}</span></span>
+    ${ICON.chev}
+  </button></div>`;
+}
+
+/** one card for a whole store group: its sub-options are chosen on the product page */
+function groupCardHtml(k, items) {
+  const avail = items.filter((p) => p.available);
+  const first = avail[0] ?? items[0];
+  const min = avail.length ? Math.min(...avail.map((p) => p.price)) : 0;
+  const price = avail.length
+    ? `<span class="price"><small>از</small> ${fa(min)}<small>تومان</small></span>${avail.some((p) => p.compareAt) ? '<span class="badge sale">🔥 حراج</span>' : ''}`
+    : '<span class="badge off">ناموجود</span>';
+  return `<div class="card-wrap${avail.length ? '' : ' off'}"><button class="card glass lens press${avail.length ? '' : ' off'}" data-product="${first.id}" aria-label="${esc(k.name)}">
+    ${brandTile(k.brand, k.icon)}
+    <span class="body"><span class="name">${esc(k.name)}</span><span class="meta">${fa(items.length)} گزینه — نوع و مدت را انتخاب کنید</span><span class="price-row">${price}</span></span>
     ${ICON.chev}
   </button></div>`;
 }
@@ -353,7 +421,11 @@ function listHtml() {
     .concat([{ k: { id: '?', name: 'سایر', brand: 'other', icon: null }, items: list.filter((p) => !known.has(catOf(p))) }])
     .filter((x) => x.items.length);
   const head = sections.length > 1 || S.filter !== 'sale';
-  return sections.map(({ k, items }) => `${head ? `<h2 class="sec">${brandTile(k.brand, k.icon)}<span>${esc(k.name)}</span><span class="cnt glass">${fa(items.length)} محصول</span></h2>` : ''}
+  // a store group with several options is ONE card (no section header: the card carries the group's name)
+  const grouped = (k, items) => k.id.startsWith('g') && items.length > 1;
+  return sections.map(({ k, items }) => grouped(k, items)
+    ? `<div class="list gcard">${groupCardHtml(k, items)}</div>`
+    : `${head ? `<h2 class="sec">${brandTile(k.brand, k.icon)}<span>${esc(k.name)}</span><span class="cnt glass">${fa(items.length)} محصول</span></h2>` : ''}
     <div class="list">${items.map(cardHtml).join('')}</div>`).join('');
 }
 
@@ -395,12 +467,15 @@ function viewProduct({ id }) {
   const cat = categories().find((k) => k.id === catOf(p));
   const tags = [
     p.duration && `<span class="tag glass">${ICON.clock}<span>مدت: ${esc(p.duration)}</span></span>`,
-    p.warranty && `<span class="tag glass">${ICON.shield}<span>گارانتی: ${esc(p.warranty)}</span></span>`,
+    !p.warranties?.length && p.warranty && `<span class="tag glass">${ICON.shield}<span>گارانتی: ${esc(p.warranty)}</span></span>`,
     p.available ? '<span class="badge ok">✓ موجود</span>' : '<span class="badge off">ناموجود</span>',
   ].filter(Boolean).join('');
+  const hasW = p.available && p.warranties?.length > 0;
+  // with a warranty option picked the total is that option's full price; the struck-through sale price belongs to «بدون گارانتی»
+  const sale = p.compareAt && !warrantyOf(p);
   const priceBox = `<div class="price-box glass lens">
-      <div><div class="label">${p.compareAt ? 'قیمت ویژه' : 'قیمت'}</div><div class="big">${fa(p.price)}<small>تومان</small></div></div>
-      ${p.compareAt ? `<div style="text-align:end"><span class="badge sale">٪${fa(p.discount)} تخفیف</span><div class="was">${fa(p.compareAt)} تومان</div></div>` : ''}
+      <div><div class="label" id="pb-label">${sale ? 'قیمت ویژه' : hasW ? 'مبلغ قابل پرداخت' : 'قیمت'}</div><div class="big" id="pb-big">${fa(totalOf(p))}<small>تومان</small></div></div>
+      <div style="text-align:end" id="pb-sale">${sale ? `<span class="badge sale">٪${fa(p.discount)} تخفیف</span><div class="was">${fa(p.compareAt)} تومان</div>` : ''}</div>
     </div>`;
   const terms = p.terms
     ? `<section class="terms glass"><h2>📜 شرایط و توضیحات</h2><div class="rich">${p.terms}</div><div class="end" id="terms-end"></div></section>`
@@ -412,14 +487,16 @@ function viewProduct({ id }) {
   } else {
     actions = `${p.terms ? `<div class="read-hint" id="read-hint">👇 برای فعال شدن دکمه، شرایط را تا انتها بخوانید</div>` : ''}
       <div class="stack">
-        <button class="btn gold sheen press" id="agree" ${p.terms ? 'disabled' : ''}><span>${esc(AGREE_BUTTON)}</span></button>
+        <button class="btn gold sheen press" id="agree" ${p.terms ? 'disabled' : ''}><span>${esc(buyLabel(p))}</span></button>
         <button class="btn link" data-act="back"><span>❌ انصراف</span></button>
       </div>`;
   }
   return `${p.photo ? `<img class="p-photo" src="${esc(p.photo)}" alt="">` : ''}
     <div class="p-hero">${p.photo ? brandTile(p.brand, p.icon) : tileHtml(p)}<div><h1>${esc(p.name)}</h1>${cat ? `<div class="cat">${esc(cat.name)}${p.number ? ' · شماره‌ی ' + faDigits(p.number) + ' در منو' : ''}</div>` : ''}</div></div>
+    ${optionChips(p)}
     <div class="tags">${tags}</div>
     ${priceBox}
+    ${hasW ? warrantyCards(p) : ''}
     ${terms}
     <div class="actionbar glass">${actions}</div>`;
 }
@@ -427,6 +504,28 @@ function viewProduct({ id }) {
 bind.product = ({ id }) => {
   const p = productById(id);
   const btn = document.getElementById('agree');
+  // sub-option chips (store group): switch the open product in place
+  document.querySelectorAll('[data-opt]').forEach((b) => b.addEventListener('click', () => {
+    const next = Number(b.dataset.opt);
+    if (!p || next === p.id) return;
+    E.haptic.select();
+    current().id = next;
+    rerenderSheet();
+  }));
+  // warranty cards: radio behaviour, price box and buy button follow
+  document.querySelectorAll('[data-w]').forEach((b) => b.addEventListener('click', () => {
+    if (!p) return;
+    const key = Number(b.dataset.w);
+    S.warranty = { productId: p.id, id: key === 0 ? null : key };
+    E.haptic.select();
+    document.querySelectorAll('[data-w]').forEach((x) => { const on = x === b; x.classList.toggle('on', on); x.setAttribute('aria-checked', String(on)); });
+    const sale = p.compareAt && !warrantyOf(p);
+    document.getElementById('pb-big').innerHTML = `${fa(totalOf(p))}<small>تومان</small>`;
+    document.getElementById('pb-label').textContent = sale ? 'قیمت ویژه' : 'مبلغ قابل پرداخت';
+    document.getElementById('pb-sale').innerHTML = sale ? `<span class="badge sale">٪${fa(p.discount)} تخفیف</span><div class="was">${fa(p.compareAt)} تومان</div>` : '';
+    const label = btn?.querySelector('span');
+    if (label) label.textContent = buyLabel(p);
+  }));
   if (!p || !btn) return;
   btn.addEventListener('click', () => agree(p, btn));
   const end = document.getElementById('terms-end');
@@ -460,7 +559,7 @@ async function agree(p, btn) {
     const r = await api('checkout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Eitaa-Init-Data': E.initData() },
-      body: JSON.stringify({ productId: p.id }),
+      body: JSON.stringify({ productId: p.id, warrantyId: warrantyOf(p)?.id ?? null }),
     });
     S.checkout = r;
     S.upload = null;
@@ -513,7 +612,7 @@ function viewPay({ id }) {
     <section class="amount glass lens">
       <div class="label">مبلغ قابل پرداخت</div>
       <div class="big">${fa(co.product.price)}<small>تومان</small></div>
-      <div class="for">بابت «<bdi>${esc(co.product.name)}</bdi>»</div>
+      <div class="for">بابت «<bdi>${esc(co.product.name)}</bdi>»${co.product.warrantyDays ? ` · 🛡 ${esc(wTitle(co.product.warrantyDays))}` : ''}</div>
     </section>
     <button class="bank glass lens press" id="card" aria-label="کپی شماره کارت">
       <span class="row"><span class="chip-ic"></span><span class="brand-s"><img src="/miniapp/brand/logo.webp" alt="">مای آکادمی</span></span>

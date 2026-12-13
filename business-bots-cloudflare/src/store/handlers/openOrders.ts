@@ -7,18 +7,19 @@ import { formatPrice, parseLocalDateTime } from '../../lib/time';
 import { OPEN_ORDERS_LABEL } from '../labels';
 import type { StoreContext } from '../types';
 import { escapeHtml } from '../utils';
+import { warrantyTag } from '../warranty';
 
 const MAX_SHOWN = 15;
 const MAX_CHARS = 3800; // one message holds ≤ 4096 characters
 const clip = (s: string, n = 40) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
-type OrderLike = { id: number; product_name: string; customer_telegram_id: number; customer_username?: string | null; decided_at: string | null };
+type OrderLike = { id: number; product_name: string; customer_telegram_id: number; customer_username?: string | null; decided_at: string | null; warranty_option_days?: number | null };
 
 /** One order (HTML): number, product, customer name/@username/numeric id, hours since payment. Also used by the stalled alert. */
 export function openOrderHtml(o: OrderLike, name: string | null | undefined, nowMs: number): string {
   const paid = o.decided_at ? parseLocalDateTime(o.decided_at) : null;
   const user = o.customer_username ? ' (@' + escapeHtml(o.customer_username) + ')' : '';
-  return '<b>#' + o.id + '</b> — ' + escapeHtml(clip(o.product_name, 60)) + '\n' +
+  return '<b>#' + o.id + '</b> — ' + escapeHtml(clip(o.product_name, 60)) + (o.warranty_option_days ? ' · ' + warrantyTag(o.warranty_option_days) : '') + '\n' +
     '👤 <a href="tg://user?id=' + o.customer_telegram_id + '">' + escapeHtml(clip(name || 'مشتری')) + '</a>' + user +
     ' — <code>' + o.customer_telegram_id + '</code>' +
     (paid != null ? '\n⏱ ' + Math.max(0, Math.floor((nowMs - paid) / 3600000)) + ' ساعت از پرداخت' : '');

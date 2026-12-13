@@ -412,3 +412,15 @@ legacy/                  (فقط محلی، در گیت نیست) کد اصلی 
 - webhookها با هدر `X-Telegram-Bot-Api-Secret-Token` محافظت می‌شوند؛ بدون آن پاسخ ۴۰۱ است.
 - توکن‌ها و کلیدها فقط در `wrangler secret` (و `.dev.vars` محلی که در گیت نیست) نگهداری می‌شوند.
 - `.env`، `*.db`، `migration_out/` و `backups/` در `.gitignore` هستند. مخزن عمومی است؛ هیچ داده‌ی مشتری یا کلیدی را commit نکنید.
+
+## Warranty options and product groups (round 9)
+
+**Warranty options.** The owner defines, per product, any number of warranty options by hand: *days* + the **full price of the product with that warranty** (Toman). «بدون گارانتی» is always the product's own price and is shown first whenever the product has at least one option; a product without options looks exactly as before.
+
+- Storage: `migrations/store/0011_warranty.sql` — a new table `product_warranties` and two nullable columns `orders.warranty_option_days` / `warranty_option_price` (additive only). At confirmation the chosen days are copied into the existing `orders.warranty_days`, so the existing clock (`warranty_expires_at` = delivery + days, Tehran time), the «🛠 مشکل دارم» button, «اشتراک‌های من» («🛡 گارانتی: فعال تا …») and the delivery message already show it.
+- Admin: `/warranty` (product picker), `/warranty <id>` (menu), `/warranty <id> 30 2490000` (add/replace in one line); the product edit card has «🛡 گزینه‌های گارانتی» (add by typing `30 2490000`, ⭐ recommended, 🗑 remove). Receipts, the open-orders list, order/decision cards and the monshi order title show «🛡 گارانتی ۳۰ روزه».
+- Store bot: the product screen shows one button per option (`◉/○ title | price`, ⭐ on the recommended one, which is preselected; otherwise «بدون گارانتی»), the guide line, and the pay button carries the selected total.
+- Mini app: selectable cards (radio dot, title, price, one line), the buy button reads «خرید — N تومان». `POST /miniapp/api/checkout` takes `{productId, warrantyId}`; the server re-reads the option from the DB, checks it belongs to the product (else 400) and signs the price **and the warranty days** into the acceptance token — a client price is never used.
+- Pricing rule: an option's price is the whole price. A **discount code applies to that total** (percent or fixed); the product's compare-at price belongs to «بدون گارانتی» only. Option prices are fixed numbers: scheduled sales and auto pricing change the product's own price, not the options' — the owner updates them.
+
+**Groups (GPT / Gemini / Notion).** The catalog already shows one card per group with the options inside (bot: group table; mini app: one card per group, the sub-option chips sit at the top of the product page, a single-option group opens its product directly). `scripts/groups_gpt_gemini_notion.sql` is an idempotent, reviewable script (not a migration) that creates the missing groups and sets `group_id` / `option_label` / `sort_order` of products 1–9 — run it once after a backup.

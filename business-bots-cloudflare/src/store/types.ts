@@ -14,6 +14,8 @@ export interface PurchaseDraft {
   createdAt?: number;
   /** Tehran wall clock of the «✅ … می‌پذیرم» press, saved on the order */
   termsAcceptedAt?: string | null;
+  /** round 9: the chosen warranty option (id, days, full price with it); absent = none */
+  warrantyId?: number | null; warrantyDays?: number | null; warrantyPrice?: number | null;
 }
 
 export interface StoreSession extends SceneSession {
@@ -27,6 +29,8 @@ export interface StoreSession extends SceneSession {
   uiV2?: boolean;
   awaitingDiscountCodeFor?: number | null;
   pendingPurchase?: PurchaseDraft | null;
+  /** round 9: the warranty the customer picked on a product screen (id null = «بدون گارانتی»); re-validated against the DB at every step */
+  warrantySel?: { productId: number; id: number | null } | null;
   awaitingReceiptFor?: PurchaseDraft | null;
   /** admin typing a custom number for a referral setting */
   awaitingReferralInput?: 'required' | 'minAmount' | 'discValue' | 'discValidDays' | null;
@@ -34,7 +38,7 @@ export interface StoreSession extends SceneSession {
   awaitingRejectReasonFor?: { orderId: number; chatId: number; messageId: number; caption: string; at: number } | null;
   /** admin typing one value of the supplier panel (expires after 15 min) */
   awaitingSupplierInput?: {
-    kind: 'sup_key' | 'sup_key_edit' | 'sup_uid' | 'def_percent' | 'def_fixed'
+    kind: 'war_add' | 'sup_key' | 'sup_key_edit' | 'sup_uid' | 'def_percent' | 'def_fixed'
       | 'imp_group' | 'imp_label' | 'imp_duration' | 'imp_warranty' | 'imp_percent' | 'imp_fixed' | 'imp_terms'
       | 'src_percent' | 'src_fixed' | 'fo_msg' | 'fo_rid' | 'fo_text' | 'fo_cost' | 'fo_cancel_reason'
       | 'sup_topup' | 'wal_refund' | 'wal_adjust'

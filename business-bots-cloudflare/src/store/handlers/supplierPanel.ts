@@ -20,6 +20,7 @@ import { handleSourcesCallback, handleSourcesText } from './supplierSources';
 import { handleFulfillmentText } from './fulfillmentAdmin';
 import { handleStockText } from './stockAdmin';
 import { handleWalletCallback, handleWalletText } from './supplierWallet';
+import { handleWarrantyText } from './warrantyAdmin';
 import { usd, walletBalance } from '../suppliers/wallet';
 import { recomputeOption, recomputeSupplierOptions } from '../suppliers/recompute';
 
@@ -513,6 +514,7 @@ async function handleInputText(
   if (await handleFulfillmentText(ctx, pending.kind, pending.ref, text)) return;
   if (await handleStockText(ctx, pending.kind, pending.ref, text)) return;
   if (await handleWalletText(ctx, pending.kind, pending.ref, text)) return;
+  if (await handleWarrantyText(ctx, pending.kind, pending.ref, text)) return;
 
   const problem = await applyTypedInput(ctx, pending.kind, pending.ref, text);
   if (problem) {
