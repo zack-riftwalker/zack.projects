@@ -7,6 +7,7 @@ import type { StoreContext } from './types';
 import { afterPayProduct, sendAfterPay } from './afterPay';
 import type { Order } from './db';
 import { formatJalaliLong, warrantyLengthText } from '../lib/time';
+import { warrantyTag } from './warranty';
 
 // Customer-facing texts. The preparing text mirrors the one monshi sends from
 // the support account — used here only as the fallback when monshi could not
@@ -97,7 +98,7 @@ export async function onOrderPaidFailed(app: StoreApp, event: { order_id: unknow
   const adminMsg =
     '⚠️ *پیام آماده‌سازی سفارش #' + orderId + ' از طریق حساب پشتیبانی ارسال نشد.*\n' +
     '(احتمالاً مشتری هنوز با پشتیبانی چت نکرده است — دلیل: ' + escapeMarkdown(event.reason || 'نامشخص') + ')\n\n' +
-    '📦 محصول: ' + escapeMarkdown(order.product_name) + '\n' +
+    '📦 محصول: ' + escapeMarkdown(order.product_name) + (order.warranty_option_days ? ' · ' + warrantyTag(order.warranty_option_days) : '') + '\n' +
     '👤 مشتری: ' + order.customer_telegram_id + '\n\n' +
     '✅ پیام آماده‌سازی از طریق خود ربات فروشگاه برای مشتری ارسال شد.\n' +
     'بعد از تحویل اکانت، با دکمه زیر سفارش را «تحویل شده» کنید:';

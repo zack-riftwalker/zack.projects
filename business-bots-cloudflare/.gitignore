@@ -12,3 +12,6 @@ legacy/
 
 # D1 dumps from `npm run db:backup` — contain customer data, never commit
 backups/
+
+# generated at deploy time with real IDs — deleted after every deploy, never commit
+wrangler.deploy.toml

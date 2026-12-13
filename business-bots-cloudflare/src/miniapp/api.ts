@@ -16,6 +16,7 @@ import { hitLimit } from './rateLimit';
 import { entitiesToHtml } from './richText';
 import { matchBrand } from './brands';
 import { supportUsername } from './support';
+import { findWarranty, pricedProduct, sortWarranties, warrantyTag, type WarrantyOption } from '../store/warranty';
 
 export const STORE_NAME = 'مای آکادمی';
 export const API_PREFIX = '/miniapp/api/';
@@ -48,6 +49,7 @@ export const MSG = {
   rateIp: 'درخواست‌ها زیاد است؛ لطفاً چند دقیقه بعد دوباره امتحان کنید.',
   notDelivered: 'ارسال رسید ناموفق بود؛ لطفاً دوباره تلاش کنید یا رسید را در چت پشتیبانی بفرستید.',
   badRequest: 'درخواست نامعتبر است.',
+  badWarranty: 'این گزینه‌ی گارانتی دیگر معتبر نیست؛ صفحه‌ی محصول را تازه کنید.',
   server: 'خطای غیرمنتظره‌ای رخ داد؛ لطفاً دوباره تلاش کنید.',
   notFound: 'پیدا نشد.',
 } as const;
@@ -84,6 +86,8 @@ export interface CatalogProduct {
   duration: string | null; warranty: string | null; photo: string | null; terms: string; number: number | null;
   /** category id: «g<groupId>» for a store group, «b-<brand>» otherwise; brand = icon/tint key; icon = brand icon URL */
   cat: string; brand: string; icon: string | null;
+  /** warranty options (round 9): the FULL price with each; «بدون گارانتی» is `price`. [] = none */
+  warranties: { id: number; days: number; price: number; recommended: boolean }[];
 }
 
 export interface CatalogCategory { id: string; name: string; brand: string; icon: string | null; count: number }
@@ -94,6 +98,7 @@ export async function buildCatalog(apps: Apps, defer: (p: Promise<unknown>) => v
   const groups: { id: number; name: string }[] = [];
   const categories: CatalogCategory[] = [];
   const products: CatalogProduct[] = [];
+  const warranties = await store.db.getAllWarranties();
   for (const p of rows) {
     if (p.group_id != null && !groups.some((g) => g.id === p.group_id)) groups.push({ id: p.group_id, name: p.group_name ?? '' });
     // the owner's store groups win; otherwise the brand the name mentions (MINIAPP brand categories)
@@ -123,6 +128,7 @@ export async function buildCatalog(apps: Apps, defer: (p: Promise<unknown>) => v
       cat: cat.id,
       brand: brand.key,
       icon: brand.icon,
+      warranties: sortWarranties(warranties.filter((w) => w.product_id === p.id)).map((w) => ({ id: w.id, days: w.days, price: w.price, recommended: w.is_recommended === 1 })),
     });
   }
   // «سایر» (no brand) last; the rest keep catalog order
@@ -252,20 +258,20 @@ async function hmacHex(key: string, data: string): Promise<string> {
 }
 
 /** «user.product.price.ms.sig»: proves which price the customer saw and when they accepted the terms */
-export async function signAcceptance(appToken: string, userId: number, productId: number, price: number, ms: number): Promise<string> {
-  const data = [userId, productId, price, ms].join('.');
+export async function signAcceptance(appToken: string, userId: number, productId: number, price: number, ms: number, warrantyDays = 0): Promise<string> {
+  const data = [userId, productId, price, ms, ...(warrantyDays > 0 ? [warrantyDays] : [])].join('.');
   return data + '.' + (await hmacHex(appToken, data));
 }
 
-export async function readAcceptance(appToken: string, token: string, userId: number, productId: number, nowMs: number): Promise<{ price: number; ms: number } | null> {
-  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)\.([0-9a-f]{64})$/.exec(token ?? '');
+export async function readAcceptance(appToken: string, token: string, userId: number, productId: number, nowMs: number): Promise<{ price: number; ms: number; warrantyDays: number } | null> {
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?\.([0-9a-f]{64})$/.exec(token ?? '');
   if (!m || Number(m[1]) !== userId || Number(m[2]) !== productId) return null;
-  const expected = await hmacHex(appToken, [m[1], m[2], m[3], m[4]].join('.'));
+  const expected = await hmacHex(appToken, [m[1], m[2], m[3], m[4], ...(m[5] ? [m[5]] : [])].join('.'));
   let diff = 0;
-  for (let i = 0; i < 64; i++) diff |= expected.charCodeAt(i) ^ m[5].charCodeAt(i);
+  for (let i = 0; i < 64; i++) diff |= expected.charCodeAt(i) ^ m[6].charCodeAt(i);
   const ms = Number(m[4]);
   if (diff !== 0 || nowMs - ms > ACCEPT_MAX_AGE_MS || ms - nowMs > 5 * 60 * 1000) return null;
-  return { price: Number(m[3]), ms };
+  return { price: Number(m[3]), ms, warrantyDays: m[5] ? Number(m[5]) : 0 };
 }
 
 async function authenticate(req: Request, apps: Apps): Promise<EitaaWebAppUser | Response> {
@@ -289,10 +295,13 @@ async function checkout(req: Request, apps: Apps): Promise<Response> {
   const store = apps.store;
   if (!store) return fail(503, MSG.noStore);
   let productId = NaN;
+  let warrantyId: unknown = null;
   try {
     const raw = await req.text();
     if (raw.length > 2048) return fail(400, MSG.badRequest);
-    productId = Number(JSON.parse(raw)?.productId);
+    const body = JSON.parse(raw);
+    productId = Number(body?.productId);
+    warrantyId = body?.warrantyId ?? null;
   } catch {
     return fail(400, MSG.badRequest);
   }
@@ -302,11 +311,18 @@ async function checkout(req: Request, apps: Apps): Promise<Response> {
   if (p.is_available === 0) return fail(409, MSG.unavailable);
   const card = await store.db.getStoreSettings();
   if (!card?.card_number) return fail(503, MSG.noCard);
-  const acceptToken = await signAcceptance(apps.env.EITAA_APP_TOKEN!, user.id, p.id, p.price, now);
-  console.log('🛒 [MiniApp] checkout: Eitaa user ' + user.id + ' → product ' + p.id);
+  // the warranty option is chosen by id only: its price comes from the DB, and it must belong to this product
+  let warranty: WarrantyOption | undefined;
+  if (warrantyId !== null && warrantyId !== 0) {
+    warranty = findWarranty(await store.db.getWarranties(p.id), p.id, warrantyId);
+    if (!warranty) return fail(400, MSG.badWarranty);
+  }
+  const total = pricedProduct(p, warranty).price;
+  const acceptToken = await signAcceptance(apps.env.EITAA_APP_TOKEN!, user.id, p.id, total, now, warranty?.days ?? 0);
+  console.log('🛒 [MiniApp] checkout: Eitaa user ' + user.id + ' → product ' + p.id + (warranty ? ' (warranty ' + warranty.days + 'd)' : ''));
   return json({
     ok: true,
-    product: { id: p.id, name: cleanName(p.name), price: p.price },
+    product: { id: p.id, name: cleanName(p.name), price: total, ...(warranty ? { warrantyDays: warranty.days } : {}) },
     card: { number: card.card_number, holder: card.card_holder_name || null },
     acceptedAt: new Date(now).toISOString(),
     acceptedText: jalaliAt(now),
@@ -354,12 +370,19 @@ async function receipt(req: Request, apps: Apps): Promise<Response> {
   const p = apps.store ? await apps.store.db.getCustomerProductById(productId) : undefined;
   const productName = p ? cleanName(p.name) : 'محصول #' + productId;
   const name = displayName(user);
-  const reason = '🧾 رسید پرداخت (برنامک) · ' + productName + ' · ' + formatPrice(accepted.price) + ' تومان';
+  const warrantyText = accepted.warrantyDays ? warrantyTag(accepted.warrantyDays) : '';
+  const reason = '🧾 رسید پرداخت (برنامک) · ' + productName + (warrantyText ? ' · ' + warrantyText : '') + ' · ' + formatPrice(accepted.price) + ' تومان';
   const lines = [
     '📜 شرایط را پذیرفته: ' + jalaliAt(accepted.ms),
     '👤 ایتا: ' + name + ' · ' + user.id,
+    ...(warrantyText ? [warrantyText] : []),
   ];
-  if (p && p.price !== accepted.price) lines.push('⚠️ قیمت فعلی محصول: ' + formatPrice(p.price) + ' تومان');
+  // the price the customer saw is signed in the token; with a warranty it is that option's price, not the product's
+  if (p && accepted.warrantyDays) {
+    const now_ = (await apps.store!.db.getWarranties(productId)).find((o) => o.days === accepted.warrantyDays);
+    if (!now_ || now_.price !== accepted.price) lines.push('⚠️ قیمت فعلی این گارانتی: ' + (now_ ? formatPrice(now_.price) + ' تومان' : 'حذف شده'));
+  }
+  if (p && !accepted.warrantyDays && p.price !== accepted.price) lines.push('⚠️ قیمت فعلی محصول: ' + formatPrice(p.price) + ' تومان');
   const text = lines.join('\n');
 
   const { customer } = await monshi.db.touchCustomer(chatId, name);

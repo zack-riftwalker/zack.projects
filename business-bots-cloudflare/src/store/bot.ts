@@ -22,6 +22,7 @@ import { registerBridgeHandler } from './bridgeHandlers';
 import { registerReferralHandler } from './handlers/referralPanel';
 import { registerAnnounceScheduleHandler } from './handlers/announceSchedule';
 import { registerPriceScheduleAdmin } from './handlers/priceScheduleAdmin';
+import { registerWarrantyAdmin } from './handlers/warrantyAdmin';
 import { registerSupplierPanel, supplierTextMiddleware } from './handlers/supplierPanel';
 import { registerFulfillmentAdmin } from './handlers/fulfillmentAdmin';
 import { registerOpenOrders } from './handlers/openOrders';
@@ -54,6 +55,7 @@ export const STORE_COMMANDS = [
 const ADMIN_COMMANDS = [
   { command: 'orders', description: '📦 سفارش‌های در حال انجام' },
   { command: 'panel', description: '🎛 پنل مدیریت' },
+  { command: 'warranty', description: '🛡 گزینه‌های گارانتی محصول' },
 ];
 
 export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<StoreContext> {
@@ -103,7 +105,7 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
     // receipt decisions / manual delivery must work even while the admin is half-way through a wizard
     bypass: (ctx) => STAGE_BYPASS_RE.test(ctx.callbackQuery?.data ?? ''),
     // /start, /panel and the panel buttons leave the wizard instead of becoming its input (e.g. a product named "/start")
-    exit: (ctx) => /^\/(start|panel|products|orders)(@\w+)?(\s|$)/.test(ctx.message?.text ?? '') || ADMIN_PANEL_LABELS.includes(ctx.message?.text ?? ''),
+    exit: (ctx) => /^\/(start|panel|products|orders|warranty)(@\w+)?(\s|$)/.test(ctx.message?.text ?? '') || ADMIN_PANEL_LABELS.includes(ctx.message?.text ?? ''),
   });
   bot.use(stage.middleware());
 
@@ -186,6 +188,7 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
   registerReferralHandler(bot, isAdmin);
   registerAnnounceScheduleHandler(bot, isAdmin);
   registerPriceScheduleAdmin(bot, isAdmin);
+  registerWarrantyAdmin(bot, isAdmin);
   registerSupplierPanel(bot, isAdmin);
   registerFulfillmentAdmin(bot, isAdmin);
   registerOpenOrders(bot, isAdmin);

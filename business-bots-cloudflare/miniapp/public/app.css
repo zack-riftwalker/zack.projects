@@ -389,6 +389,49 @@ html[data-theme="light"] .grab::before { background: rgb(20 40 100 / .25); }
 .rich pre { display: block; padding: 10px; overflow-x: auto; white-space: pre; margin: 6px 0; }
 .rich blockquote { margin: 8px 0; padding: 6px 12px; border-inline-start: 3px solid var(--blue-400); background: rgb(96 165 255 / .1); border-radius: 12px; border-start-start-radius: 0; border-end-start-radius: 0; white-space: pre-wrap; color: var(--text); }
 .terms .end { height: 1px; }
+/* ─── warranty options + group sub-options (round 9) ────────────────────────
+   Selectable cards: radio dot · title + one line · price at the line end. Colors come from the existing tokens, so
+   light and dark follow the theme; at phone width the price column stays on one line and the title wraps. */
+.wopts, .opts { margin: 0 0 12px; }
+.wopts .wh, .opts .wh { font-size: 12.5px; color: var(--text-3); margin: 0 4px 8px; }
+.wlist { display: grid; gap: 8px; }
+.wopt {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; text-align: start; border: 0;
+  border-radius: var(--r-20); color: var(--text); font: inherit; cursor: pointer;
+}
+.wopt > * { position: relative; z-index: 3; }
+.wopt .dot {
+  width: 20px; height: 20px; flex: none; border-radius: 50%; border: 2px solid var(--line-3); background: transparent;
+  display: grid; place-items: center; transition: border-color .2s var(--ease), background .2s var(--ease);
+}
+.wopt .dot::after { content: ''; width: 10px; height: 10px; border-radius: 50%; background: var(--grad-blue); transform: scale(0); transition: transform .3s var(--spring); }
+.wopt .wt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.wopt .wt b { font-size: 14.5px; font-weight: 700; line-height: 1.6; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wopt .wt small { font-size: 12px; color: var(--text-3); line-height: 1.6; }
+.wopt .wp { flex: none; font-weight: 700; font-size: 15px; color: var(--price); white-space: nowrap; }
+.wopt .wp small { font-weight: 400; font-size: 11px; margin-inline-start: 3px; opacity: .85; }
+.wopt.on { box-shadow: var(--g-inner), 0 0 0 2px var(--blue-400), var(--g-shadow); }
+.wopt.on .dot { border-color: var(--blue-400); }
+.wopt.on .dot::after { transform: scale(1); }
+html[data-theme="light"] .wopt.on { box-shadow: var(--g-inner), 0 0 0 2px var(--blue-500), var(--g-shadow); }
+html[data-theme="light"] .wopt.on .dot { border-color: var(--blue-500); }
+html[data-theme="light"] .wopt .dot { border-color: rgb(18 50 140 / .35); }
+.wguide { font-size: 12.5px; color: var(--text-3); text-align: start; margin: 10px 4px 0; line-height: 1.8; }
+.orow { display: flex; flex-wrap: wrap; gap: 8px; }
+.opt {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 38px; padding: 6px 14px; border-radius: var(--r-pill);
+  border: 1.5px solid rgb(255 255 255 / .18); background: rgb(255 255 255 / .05); color: var(--text-2); font: inherit; font-size: 13.5px; cursor: pointer;
+  transition: background .2s var(--ease), border-color .2s var(--ease), transform .3s var(--spring);
+}
+html[data-theme="light"] .opt { border-color: rgb(18 50 140 / .2); background: rgb(255 255 255 / .55); }
+.opt:active { transform: scale(.95); }
+.opt.on { border-color: var(--blue-400); background: rgb(18 97 255 / .22); color: var(--text); font-weight: 700; }
+html[data-theme="light"] .opt.on { border-color: var(--blue-500); background: rgb(18 97 255 / .12); }
+.opt.off { opacity: .65; }
+.opt small { font-size: 11px; color: var(--bad-400); }
+html[data-theme="light"] .opt small { color: #b8314a; }
+.gcard { margin-top: 12px; }
+@media (max-width: 360px) { .wopt { padding: 10px 12px; gap: 10px; } .wopt .wp { font-size: 14px; } }
 .read-hint { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-3); justify-content: center; margin-bottom: 8px; }
 .read-hint.done { color: var(--ok-400); }
 html[data-theme="light"] .read-hint.done { color: #157a4a; }

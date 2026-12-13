@@ -19,6 +19,7 @@ import { getSupplier, readCatalog } from './store';
 import { completeStockOrder, notifyStockProblem } from './stockOrders';
 import { usd, walletBalance } from './wallet';
 import { syncSupplier } from './sync';
+import { warrantyTag } from '../warranty';
 import type { SupplierOrderRow, SupplierRow } from './types';
 
 /** A placement lease: a `placing` row older than this means the Worker died after (maybe) sending. */
@@ -849,7 +850,7 @@ export async function sendDeliveredNotice(
   const html = [
     '✅ سفارش #' + order.id + ' تحویل شد',
     customerRefHtml({ id: order.customer_telegram_id, name: customer?.display_name ?? String(order.customer_telegram_id), username: order.customer_username }),
-    '📦 محصول: ' + escapeHtml(order.product_name),
+    '📦 محصول: ' + escapeHtml(order.product_name) + (order.warranty_option_days ? ' · ' + warrantyTag(order.warranty_option_days) : ''),
     source,
     money,
     ...extra,

@@ -1,5 +1,6 @@
 import type { Db, Stmt } from '../lib/budget';
 import { audienceFilter } from './audience';
+import type { WarrantyOption } from './warranty';
 
 export interface CustomerProduct {
   id: number; name: string; price: number; terms_text: string | null;
@@ -31,6 +32,8 @@ export interface Order {
   delivery_claimed_at?: string | null;
   /** «✅ همه موارد بالا را خواندم و می‌پذیرم» pressed (Tehran wall clock); NULL on older orders */
   terms_accepted_at?: string | null;
+  /** round 9: the warranty option the customer chose (days / full price with it); NULL = none. warranty_days is set from it at confirmation */
+  warranty_option_days?: number | null; warranty_option_price?: number | null;
 }
 export interface DiscountCode {
   id: number; code: string; customer_product_id: number; discount_type: 'percent' | 'fixed';
@@ -280,6 +283,41 @@ export class StoreDb {
     ).all<DiscountCode>()).results;
   }
 
+  // ─── Warranty options (round 9, src/store/warranty.ts) ───────────────────
+  async getWarranties(productId: number): Promise<WarrantyOption[]> {
+    return (await this.q('SELECT id, product_id, days, price, is_recommended, sort_order FROM product_warranties WHERE product_id = ? ORDER BY sort_order, days, id', productId).all<WarrantyOption>()).results;
+  }
+
+  /** Every option of every product (the mini app catalog: one query for all). */
+  async getAllWarranties(): Promise<WarrantyOption[]> {
+    return (await this.q('SELECT id, product_id, days, price, is_recommended, sort_order FROM product_warranties ORDER BY product_id, sort_order, days, id').all<WarrantyOption>()).results;
+  }
+
+  async getWarranty(id: number): Promise<WarrantyOption | undefined> {
+    return (await this.q('SELECT id, product_id, days, price, is_recommended, sort_order FROM product_warranties WHERE id = ?', id).first<WarrantyOption>()) ?? undefined;
+  }
+
+  /** Adds an option, or changes the price of the one with the same days. sort_order follows the days. */
+  async upsertWarranty(productId: number, days: number, price: number): Promise<void> {
+    await this.q(
+      `INSERT INTO product_warranties (product_id, days, price, sort_order) VALUES (?, ?, ?, ?)
+       ON CONFLICT(product_id, days) DO UPDATE SET price = excluded.price`,
+      productId, days, price, days,
+    ).run();
+  }
+
+  async removeWarranty(productId: number, id: number): Promise<boolean> {
+    return (await this.q('DELETE FROM product_warranties WHERE id = ? AND product_id = ?', id, productId).run()).meta.changes === 1;
+  }
+
+  /** Marks one option «پیشنهادی» (and unmarks the others); id null = nobody is recommended. */
+  async setRecommendedWarranty(productId: number, id: number | null): Promise<void> {
+    await this.db.batch([
+      this.q('UPDATE product_warranties SET is_recommended = 0 WHERE product_id = ?', productId),
+      this.q('UPDATE product_warranties SET is_recommended = 1 WHERE id = ? AND product_id = ?', id ?? 0, productId),
+    ]);
+  }
+
   // ─── Product groups (SUPPLIER_PLAN.md §3) ────────────────────────────────
   /** Products and the groups they belong to, in one batch (the storefront catalog). */
   async getCatalogData(): Promise<{ products: CustomerProduct[]; groups: ProductGroup[] }> {
@@ -415,14 +453,16 @@ export class StoreDb {
     customerTelegramId: number; customerProductId: number; productName: string; price: number;
     receiptFileId: string; receiptType: string; discountCodeId?: number | null; receiptUniqueId?: string | null;
     customerUsername?: string | null; termsAcceptedAt?: string | null;
+    /** round 9: the chosen warranty option (days, full price with it); omitted/null = none */
+    warrantyDays?: number | null; warrantyPrice?: number | null;
   }) {
     const r = await this.q(`
     INSERT INTO orders
       (customer_telegram_id, customer_product_id, product_name, price, receipt_file_id, receipt_type, discount_code_id, receipt_unique_id, customer_username,
-       terms_accepted_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       terms_accepted_at, warranty_option_days, warranty_option_price)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `, p.customerTelegramId, p.customerProductId, p.productName, p.price, p.receiptFileId, p.receiptType, p.discountCodeId || null, p.receiptUniqueId || null,
-      p.customerUsername || null, p.termsAcceptedAt ?? null).run();
+      p.customerUsername || null, p.termsAcceptedAt ?? null, p.warrantyDays ?? null, p.warrantyDays ? (p.warrantyPrice ?? null) : null).run();
     return { lastInsertRowid: r.meta.last_row_id };
   }
 

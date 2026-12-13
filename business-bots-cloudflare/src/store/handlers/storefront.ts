@@ -26,6 +26,10 @@ import {
 import { markSupplierFulfillment, sourceSummary, startSupplierFulfillment } from '../suppliers/engine';
 import type { StoreContext } from '../types';
 import type { CustomerProduct, Order } from '../db';
+import {
+  unitPrice, WARRANTY_GUIDE, WARRANTY_NONE_TITLE, WARRANTY_NONE_LINE, defaultWarrantyId, findWarranty, pricedProduct, sortWarranties,
+  warrantyLine, warrantyTag, warrantyTitle, type WarrantyOption,
+} from '../warranty';
 
 export { STOREFRONT_LABEL, MY_SUBS_LABEL, RENEWAL_NOTE };
 
@@ -100,17 +104,23 @@ async function showProduct(ctx: StoreContext, product: CustomerProduct, prefix =
     return;
   }
 
+  // round 9: warranty options (none = the product screen is exactly as before)
+  const { options, selected } = await warrantySelection(ctx, product);
+  const priced = pricedProduct(product, selected);
   const makeHead = () => {
     const head = new RichText();
     if (prefix) head.add(prefix);
     head.add('📦 ').add(product.name, { bold: true }).add('\n');
-    const prices = priceLines(product);
+    const prices = priceLines(priced);
     // the normal price is struck through (an entity, so no Markdown escaping is involved)
-    const strike = priceStrikeEntity(product, prices, head.text.length);
+    const strike = priceStrikeEntity(priced, prices, head.text.length);
     if (strike) head.entities.push(strike);
     head.add(prices);
     if (product.duration_days) head.add('\n⏱ مدت: ' + product.duration_days + ' روز');
-    if (product.warranty_days) head.add('\n🛡 گارانتی: ' + product.warranty_days + ' روز');
+    if (options.length) {
+      head.add('\n🛡 ' + (selected ? warrantyTitle(selected.days) + ' — ' + warrantyLine(selected.days) : WARRANTY_NONE_TITLE + ' — ' + WARRANTY_NONE_LINE));
+      head.add('\n' + WARRANTY_GUIDE);
+    } else if (product.warranty_days) head.add('\n🛡 گارانتی: ' + product.warranty_days + ' روز');
     return head.add('\n\n');
   };
   let body = withTerms(makeHead(), product, '');
@@ -123,11 +133,42 @@ async function showProduct(ctx: StoreContext, product: CustomerProduct, prefix =
     entities: body.entities,
     ...(product.photo_file_id ? { photo: product.photo_file_id } : {}),
     ...Markup.inlineKeyboard([
+      ...warrantyRows(product, options, selected),
       [Markup.button.callback('🎟 کد تخفیف دارم', 'cust_disc_enter_' + product.id, 'primary')],
-      [Markup.button.callback('💳 پرداخت کارت به کارت', 'ui_pay_' + product.id, 'success')],
+      [Markup.button.callback(options.length ? '💳 پرداخت کارت به کارت — ' + formatPrice(priced.price) + ' تومان' : '💳 پرداخت کارت به کارت', 'ui_pay_' + product.id, 'success')],
       [back], [HOME_BTN()],
     ]),
   });
+}
+
+/**
+ * The warranty options of a product and the one currently chosen. The choice lives in the session but is re-validated
+ * against the DB every time: an option that was removed, or belongs to another product, falls back to the default
+ * (the recommended option, else «بدون گارانتی»). A product without options → { options: [], selected: null }.
+ */
+export async function warrantySelection(ctx: StoreContext, product: CustomerProduct): Promise<{ options: WarrantyOption[]; selected: WarrantyOption | null }> {
+  const options = sortWarranties(await ctx.app.db.getWarranties(product.id));
+  if (options.length === 0) return { options, selected: null };
+  const sel = ctx.session?.warrantySel;
+  if (sel && sel.productId === product.id) {
+    if (sel.id === null) return { options, selected: null };
+    const found = findWarranty(options, product.id, sel.id);
+    if (found) return { options, selected: found };
+  }
+  const def = defaultWarrantyId(options);
+  return { options, selected: def === null ? null : options.find((o) => o.id === def) ?? null };
+}
+
+/** «◉ ۳۰ روز گارانتی  |  ۲٬۴۹۰٬۰۰۰ ت ⭐»: one row per option, «بدون گارانتی» (the product's price) first */
+function warrantyRows(product: CustomerProduct, options: WarrantyOption[], selected: WarrantyOption | null) {
+  if (options.length === 0) return [];
+  const mark = (on: boolean) => (on ? '◉ ' : '○ ');
+  return [
+    [Markup.button.callback(mark(!selected) + WARRANTY_NONE_TITLE + '  |  ' + formatPrice(product.price) + ' ت', 'cwar_sel_' + product.id + '_0', !selected ? 'primary' : undefined)],
+    ...options.map((o) => [Markup.button.callback(
+      mark(selected?.id === o.id) + warrantyTitle(o.days) + '  |  ' + formatPrice(o.price) + ' ت' + (o.is_recommended === 1 ? ' ⭐ پیشنهادی' : ''),
+      'cwar_sel_' + product.id + '_' + o.id, selected?.id === o.id ? 'primary' : undefined)]),
+  ];
 }
 
 const CAPTION_LIMIT = 1024;
@@ -186,13 +227,14 @@ function isWarrantyActive(order: Order): boolean {
 
 export const AGREE_BUTTON = '✅ همه موارد بالا را خواندم و می‌پذیرم';
 
-async function showAgreeScreen(ctx: StoreContext, product: CustomerProduct, finalPrice: number, discountCodeId: number | null, prefix = '') {
+async function showAgreeScreen(ctx: StoreContext, product: CustomerProduct, finalPrice: number, discountCodeId: number | null, prefix = '', warranty: WarrantyOption | null = null) {
   ctx.session.pendingPurchase = {
     productId: product.id,
     productName: product.name,
     price: finalPrice,
     discountCodeId,
     basePrice: product.price,
+    ...(warranty ? { warrantyId: warranty.id, warrantyDays: warranty.days, warrantyPrice: warranty.price } : {}),
   };
 
   const head = new RichText();
@@ -200,10 +242,11 @@ async function showAgreeScreen(ctx: StoreContext, product: CustomerProduct, fina
   head.add('📦 ').add(product.name, { bold: true }).add('\n');
   if (discountCodeId) {
     head.add('💰 قیمت با تخفیف: ').add(formatPrice(finalPrice) + ' تومان', { bold: true })
-      .add(' (قیمت اصلی: ' + formatPrice(hasCompareAt(product) ? product.compare_at_price! : product.price) + ' تومان)');
+      .add(' (قیمت اصلی: ' + formatPrice(warranty ? warranty.price : hasCompareAt(product) ? product.compare_at_price! : product.price) + ' تومان)');
   } else {
     head.add('💰 قیمت: ' + formatPrice(finalPrice) + ' تومان');
   }
+  if (warranty) head.add('\n🛡 ' + warrantyTitle(warranty.days) + ' — ' + warrantyLine(warranty.days));
   head.add('\n\n');
   const body = withTerms(head, product, '\n\nآیا با شرایط بالا موافقید؟');
   await showScreen(ctx, body.text, {
@@ -477,6 +520,27 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
     }
   });
 
+  // ── Warranty choice on the product screen (round 9): never trusts the id — it must belong to this product ──
+  bot.callbackQuery(/^cwar_sel_(\d+)_(\d+)$/, async (ctx) => {
+    const product = await ctx.app.db.getCustomerProductById(parseInt(ctx.match![1], 10));
+    if (!product || !product.is_active) {
+      await ctx.answerCallbackQuery('❌ این محصول دیگر موجود نیست.');
+      return;
+    }
+    const wid = parseInt(ctx.match![2], 10);
+    const options = await ctx.app.db.getWarranties(product.id);
+    if (wid !== 0 && !findWarranty(options, product.id, wid)) {
+      await ctx.answerCallbackQuery('⚠️ این گزینه دیگر موجود نیست.');
+      ctx.session.warrantySel = null;
+      await showProduct(ctx, product);
+      return;
+    }
+    ctx.session.warrantySel = { productId: product.id, id: wid === 0 ? null : wid };
+    ctx.session.pendingPurchase = null;
+    await ctx.answerCallbackQuery();
+    await showProduct(ctx, product);
+  });
+
   // ── Pay without a code → straight to the agree step at the original price ─
   // (cust_disc_skip_ is the old «ندارم» button of pre-UI messages)
   bot.callbackQuery(/^(ui_pay|cust_disc_skip)_(\d+)$/, async (ctx) => {
@@ -500,7 +564,8 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
     if (ctx.match![1] === 'cust_disc_skip' && pressed !== ctx.session.screenMsgId) {
       await ctx.editMessageText('➡️ بدون کد تخفیف ادامه داده شد.').catch(() => {});
     }
-    await showAgreeScreen(ctx, product, product.price, null);
+    const { selected } = await warrantySelection(ctx, product);
+    await showAgreeScreen(ctx, product, unitPrice(product, selected), null, '', selected);
   });
 
   // ── Has a discount code → expect the code text next ─────────────────────────
@@ -541,7 +606,10 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
       return;
     }
 
-    const result = await validateDiscountCode(ctx.app, ctx.message.text, product, ctx.from.id);
+    // the code works on the total the customer sees: the chosen warranty option's full price, else the product's own
+    const { selected } = await warrantySelection(ctx, product);
+    const priced = pricedProduct(product, selected);
+    const result = await validateDiscountCode(ctx.app, ctx.message.text, priced, ctx.from.id);
     if (!result.ok) {
       await dropScreenKeyboard(ctx);
       await showScreen(ctx,
@@ -555,14 +623,14 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
     }
 
     ctx.session.awaitingDiscountCodeFor = null;
-    const finalPrice = priceWithCode(product, result.discountCode);
+    const finalPrice = priceWithCode(priced, result.discountCode);
     await dropScreenKeyboard(ctx);
-    if (finalPrice >= product.price) {
+    if (finalPrice >= priced.price) {
       // the sale already beats the code: go on without it, so the customer's one use is not spent
-      await showAgreeScreen(ctx, product, product.price, null, 'ℹ️ تخفیف جشنواره‌ی این محصول از کد شما بیشتر است؛ با قیمت جشنواره ادامه می‌دهیم و کدتان مصرف نمی‌شود.\n\n');
+      await showAgreeScreen(ctx, product, priced.price, null, 'ℹ️ تخفیف جشنواره‌ی این محصول از کد شما بیشتر است؛ با قیمت جشنواره ادامه می‌دهیم و کدتان مصرف نمی‌شود.\n\n', selected);
       return;
     }
-    await showAgreeScreen(ctx, product, finalPrice, result.discountCode.id, '✅ کد تخفیف اعمال شد!\n\n');
+    await showAgreeScreen(ctx, product, finalPrice, result.discountCode.id, '✅ کد تخفیف اعمال شد!\n\n', selected);
   });
 
   // ── Agree → expect a receipt next ───────────────────────────────────────────
@@ -589,6 +657,17 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
       return;
     }
 
+    // the warranty of the agree screen must still exist with the same price (the owner may have changed it meanwhile)
+    let warranty: WarrantyOption | undefined;
+    if (usePending && pending.warrantyId) {
+      warranty = findWarranty(await ctx.app.db.getWarranties(product.id), product.id, pending.warrantyId);
+      if (!warranty || warranty.price !== pending.warrantyPrice) {
+        ctx.session.pendingPurchase = null;
+        await ctx.answerCallbackQuery();
+        await showProduct(ctx, product, '⚠️ گزینه‌های گارانتی این محصول تغییر کرده است؛ لطفاً دوباره انتخاب کنید.\n\n');
+        return;
+      }
+    }
     ctx.session.awaitingReceiptFor = {
       productId: product.id,
       productName: product.name,
@@ -597,6 +676,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
       basePrice: product.price,
       createdAt: ctx.app.apps.now().getTime(),
       termsAcceptedAt: tehranDateTime(ctx.app.apps.now()),
+      ...(warranty ? { warrantyId: warranty.id, warrantyDays: warranty.days, warrantyPrice: warranty.price } : {}),
     };
     ctx.session.pendingPurchase = null;
 
@@ -685,7 +765,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
       }
     }
 
-    const { productId, productName, price, discountCodeId } = pending;
+    const { productId, productName, price, discountCodeId, warrantyDays, warrantyPrice } = pending;
     let orderId: number;
     try {
       // keep the customer's @username current: admins see it on the receipt and the contact buttons (SUPPLIER_PLAN.md §2.3)
@@ -701,6 +781,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
         customerUsername: ctx.from.username ?? null,
         // the «✅ … می‌پذیرم» press that opened this receipt step (older drafts have none)
         termsAcceptedAt: pending.termsAcceptedAt ?? null,
+        warrantyDays: warrantyDays ?? null, warrantyPrice: warrantyPrice ?? null,
       });
       orderId = result.lastInsertRowid;
       await dropCheckoutDraft(ctx, ctx.from.id);
@@ -722,7 +803,7 @@ export function registerStorefrontHandler(bot: Bot<StoreContext>) {
         firstName: ctx.from.first_name || 'مشتری',
         username: ctx.from.username || null,
       },
-      order: { productName, price },
+      order: { productName, price, warrantyDays: warrantyDays ?? null },
       termsAcceptedAt: pending.termsAcceptedAt ?? null,
       duplicateOf,
       history,
@@ -900,7 +981,12 @@ async function onReupload(ctx: StoreContext) {
   }
   // a sale that ended (or a code that is gone) since the order: never lock in the old price
   const code = order.discount_code_id ? await ctx.app.db.getDiscountCodeById(order.discount_code_id) : undefined;
-  if ((code ? priceWithCode(product, code) : product.price) !== order.price) {
+  // a warranty option the order was made with must still exist (same days) and decides the unit price
+  const warranty = order.warranty_option_days
+    ? (await ctx.app.db.getWarranties(product.id)).find((o) => o.days === order.warranty_option_days)
+    : undefined;
+  const base = pricedProduct(product, warranty);
+  if ((order.warranty_option_days && !warranty) || (code ? priceWithCode(base, code) : base.price) !== order.price) {
     await ctx.answerCallbackQuery();
     await showProduct(ctx, product, '⚠️ قیمت این محصول از زمان سفارش قبلی تغییر کرده است؛ لطفاً دوباره خرید کنید.\n\n');
     return;
@@ -909,6 +995,7 @@ async function onReupload(ctx: StoreContext) {
     productId: product.id, productName: order.product_name, price: order.price,
     discountCodeId: order.discount_code_id, createdAt: ctx.app.apps.now().getTime(),
     termsAcceptedAt: order.terms_accepted_at ?? null, // the new receipt is for the same accepted purchase
+    ...(warranty ? { warrantyId: warranty.id, warrantyDays: warranty.days, warrantyPrice: warranty.price } : {}),
   };
   ctx.session.pendingPurchase = null;
   await ctx.answerCallbackQuery();
@@ -992,7 +1079,8 @@ async function handleOrderDecision(ctx: StoreContext, status: 'confirmed' | 'rej
     try {
       await ctx.app.db.setOrderSubscriptionSnapshot(orderId, {
         durationDays: product?.duration_days ?? null,
-        warrantyDays: product?.warranty_days ?? null,
+        // a warranty the customer chose (round 9) replaces the product-level one; its clock then runs from delivery as usual
+        warrantyDays: order.warranty_option_days ?? product?.warranty_days ?? null,
       });
     } catch (err: any) {
       console.error('❌ [Storefront] setOrderSubscriptionSnapshot failed for order #' + orderId + ':', err.message);
@@ -1042,13 +1130,17 @@ async function handleOrderDecision(ctx: StoreContext, status: 'confirmed' | 'rej
   await editCaption(originalCaption + '\n\n' + label + ' (توسط ادمین).' + (reason ? '\n📝 دلیل: ' + reason : '') + discountWarning +
     (supplierFulfilled ? '\n🔌 تحویل خودکار از تأمین‌کننده' : ''));
 
-  const customerMsg = status === 'confirmed'
+  // round 9: the chosen warranty is repeated to the customer (its clock starts at delivery)
+  const warrantyNote = status === 'confirmed' && order.warranty_option_days
+    ? '\n\n🛡 ' + warrantyTitle(order.warranty_option_days) + ' — ' + warrantyLine(order.warranty_option_days) + ' (از زمان تحویل)'
+    : '';
+  const customerMsg = (status === 'confirmed'
     ? supplierFulfilled
       ? SUPPLIER_CONFIRM_TEXT(order.product_name)
       : '✅ پرداخت شما تایید شد! سفارش «' + order.product_name + '» با موفقیت ثبت شد.\n\n' +
         '📩 برای انجام فرایند فعال‌سازی «' + order.product_name + '» به این آیدی پیام بدید: ' + ACTIVATION_CONTACT
     : '❌ متاسفانه رسید پرداخت شما تایید نشد. لطفاً دوباره تلاش کنید یا با پشتیبانی تماس بگیرید.' +
-      (reason ? '\n\n📝 دلیل: ' + reason : '');
+      (reason ? '\n\n📝 دلیل: ' + reason : '')) + warrantyNote;
   const customerExtra = status === 'rejected' && reason !== DUPLICATE_REASON_TEXT
     ? Markup.inlineKeyboard([[Markup.button.callback('📸 ارسال مجدد رسید', 'reupload_' + orderId)]])
     : {};
@@ -1066,7 +1158,7 @@ async function handleOrderDecision(ctx: StoreContext, status: 'confirmed' | 'rej
         await storeOrderPaid(ctx.app.apps, {
           order_id: orderId,
           customer_id: order.customer_telegram_id,
-          product: order.product_name,
+          product: order.product_name + (order.warranty_option_days ? ' · ' + warrantyTag(order.warranty_option_days) : ''),
         });
       } catch (err: any) {
         console.error('❌ [Storefront] Bridge failed for order #' + orderId + ':', err.message);
