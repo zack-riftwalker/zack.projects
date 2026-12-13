@@ -92,4 +92,4 @@ export function optionRowIsSplit(p: CustomerProduct): boolean {
 }
 
 export const groupHeaderText = (name: string): string =>
-  '📦 *' + escapeMarkdown(name) + '*\n\nلطفاً مدت/نوع را انتخاب کنید:';
+  '📦 *' + escapeMarkdown(name) + '*\n\nلطفاً مدت/نوع را انتخاب کنید:\n👇 روی گزینه‌ی دلخواه بزنید تا جزئیات و قیمت را ببینید';
