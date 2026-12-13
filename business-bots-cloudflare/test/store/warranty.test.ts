@@ -276,7 +276,8 @@ describe('groups + warranty', () => {
     q(t.storeDb, "INSERT INTO customer_products (name, price, group_id, option_label, sort_order) VALUES ('ChatGPT — پلاس', 2190000, 1, 'پلاس', 10), ('ChatGPT — اشتراکی', 900000, 1, 'اشتراکی', 20), ('Solo — x', 500000, 2, 'x', 0)");
     addWarranty(t, 1, 30, 2490000, 1);
     await t.send('store', callbackUpdate(CUSTOMER, 'cust_grp_1'));
-    expect(lastKb(t).map((b: any) => b.callback_data).slice(0, 2)).toEqual(['cust_prod_1', 'cust_prod_1']);
+    // option 1's price («۲٬۱۹۰٬۰۰۰ تومان», 15 wide) is over the 2-button budget → full-width combined button; option 2 stays a pair
+    expect(lastKb(t).map((b: any) => b.callback_data).slice(0, 3)).toEqual(['cust_prod_1', 'cust_prod_2', 'cust_prod_2']);
     await t.send('store', callbackUpdate(CUSTOMER, 'cust_prod_2')); // no options → unchanged
     expect(lastKb(t).some((b: any) => String(b.callback_data).startsWith('cwar_sel_'))).toBe(false);
     await t.send('store', callbackUpdate(CUSTOMER, 'cust_prod_1'));

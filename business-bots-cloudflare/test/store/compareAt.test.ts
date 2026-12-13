@@ -106,3 +106,18 @@ describe('compare-at price: admin edit', () => {
     expect(cmp(t)).toBe(1000000); // not cleared automatically
   });
 });
+
+describe('group table: long option names', () => {
+  const base: any = { id: 7, name: 'ChatGPT — x', price: 800, is_available: 1, compare_at_price: null };
+  it('«پلاس اکانت آماده · یک‌ماهه» becomes one full-width button; short names keep the 2-button row', async () => {
+    const { optionRowIsSplit } = await import('../../src/store/catalog');
+    const { fitRows } = await import('../../src/lib/markup');
+    expect(optionRowIsSplit({ ...base, option_label: 'پلاس اکانت آماده · یک‌ماهه' })).toBe(false);
+    expect(optionRowIsSplit({ ...base, option_label: '۱ ماهه' })).toBe(true);
+    // a kept pair is not split again by fitRows
+    const { optionRowLabels } = await import('../../src/store/catalog');
+    const l = optionRowLabels({ ...base, option_label: '۱ ماهه' });
+    const row = [{ text: l.name, callback_data: 'a' }, { text: l.price, callback_data: 'a' }];
+    expect(fitRows([row])).toEqual([row]);
+  });
+});

@@ -2,6 +2,7 @@ import type { StoreApp } from '../apps';
 import type { CustomerProduct, ProductGroup } from './db';
 import type { MessageEntity } from 'grammy/types';
 import type { ButtonStyle } from '../lib/markup';
+import { buttonBudget, visibleLength } from '../lib/markup';
 import { catalogLabel, escapeMarkdown, formatPrice } from './utils';
 
 export interface CatalogEntry {
@@ -82,6 +83,12 @@ export function optionRowLabels(p: CustomerProduct): { name: string; price: stri
   return p.is_available === 0
     ? { name: '⛔️ ' + label, price: 'ناموجود' }
     : { name: label, price: formatPrice(p.price) + ' تومان' + (hasCompareAt(p) ? ' 🔥' : '') };
+}
+
+/** True when the option's name fits its half of a 2-button table row; otherwise the row should be ONE full-width optionButtonLabel button. */
+export function optionRowIsSplit(p: CustomerProduct): boolean {
+  const l = optionRowLabels(p);
+  return visibleLength(l.name) <= buttonBudget(2) && visibleLength(l.price) <= buttonBudget(2);
 }
 
 export const groupHeaderText = (name: string): string =>
