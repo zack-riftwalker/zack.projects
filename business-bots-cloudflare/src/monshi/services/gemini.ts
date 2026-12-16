@@ -162,8 +162,11 @@ async function postOnce(app: MonshiApp, key: string, path: string, body: unknown
   return res.json();
 }
 
-/** a 429 retry with the next key needs at least this many calls left in the budget */
-const KEY_RETRY_RESERVE = 2;
+/**
+ * A 429 retry with the next key must leave at least this many calls for what follows (the assistant's RESERVE: send/claim/
+ * mark writes and the owner's notification) — a retry is only worth it while there is still room to notify the owner.
+ */
+export const KEY_RETRY_RESERVE = 10;
 
 /**
  * One Gemini call. With up to three keys (GEMINI_API_KEY, _2, _3; duplicates dropped): a request starts with the first
@@ -184,7 +187,7 @@ export async function post(app: MonshiApp, path: string, body: unknown, timeoutM
     } catch (err: any) {
       if (err?.status !== 429) throw err;
       rateLimitedUntil.set(key, now + KEY_COOLDOWN_MS);
-      if (i === order.length - 1 || app.apps.budget.remaining() < KEY_RETRY_RESERVE) throw err;
+      if (i === order.length - 1 || app.apps.budget.remaining() < KEY_RETRY_RESERVE + 1) throw err; // +1: the retry itself takes one
       console.warn(`⚠️ [Gemini] HTTP 429 on key ${keys.indexOf(key) + 1}, retrying with key ${keys.indexOf(order[i + 1]) + 1}`);
     }
   }

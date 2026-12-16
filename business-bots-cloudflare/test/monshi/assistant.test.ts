@@ -829,4 +829,27 @@ describe('gemini: up to three API keys', () => {
       w.mockRestore();
     }
   });
+
+  it('budget at 11 before a round: k1 429 → no key retry and no fallback model → handoff, the owner is still notified and the message is recorded as unanswered', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-r1'], assistant: [answer] });
+    const t = await withKeys(g, ['t-r1', 't-r2', 't-r3']);
+    let budget: { take(n: number): void; remaining(): number } | null = null;
+    t.deps.onBudget = (b) => { budget = b; };
+    const orig = MonshiDb.prototype.bumpCounter;
+    let bumps = 0;
+    const spy = vi.spyOn(MonshiDb.prototype, 'bumpCounter').mockImplementation(async function (this: MonshiDb, ...a) {
+      const r = await orig.apply(this, a);
+      if (++bumps === 2) budget!.take(budget!.remaining() - 11); // the run is counted: 11 calls left for the first round
+      return r;
+    });
+    try {
+      await ask(t);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(keysOf(g)).toEqual(['t-r1']); // one call: no t-r2/t-r3, no fallback model
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
+    expect(q(t.monshiDb, 'SELECT COUNT(*) AS n FROM unanswered')[0].n).toBeGreaterThan(0);
+    expect(t.tg.texts(OWNER.id).length).toBeGreaterThan(0);
+  });
 });
