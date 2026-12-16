@@ -730,3 +730,38 @@ describe('gemini: two keys, cooldown bookkeeping (reviewer M5)', () => {
     expect(g.assistantCalls().length - first).toBe(2); // primary: one call, fallback: one call — no retries with a cooling key
   });
 });
+
+describe('assistant: output sensitivity false positives and link requests', () => {
+  const FAQ = 'اشتراک‌های بیزنس و پلاس با آفر خریداری می‌شوند و فعال‌سازی ۱۰ تا ۳۰ دقیقه طول می‌کشد.';
+  it('whole words only: «آفر» is not «آف», «office» is not «off»', () => {
+    const g = grounding([], [1], '');
+    expect(validateAnswer('با آفر خریداری می‌شود', [], g).ok).toBe(true);
+    expect(validateAnswer('office hours', [], g).ok).toBe(true);
+    expect(validateAnswer('آف می‌دم', [], g).reasons).toContain('sensitive_output');
+    expect(validateAnswer('50% off', [], g).reasons).toContain('sensitive_output');
+    expect(validateAnswer('تخفیف می‌دم', [], g).reasons).toContain('sensitive_output');
+    expect(validateAnswer('تخفیف‌ها زیاد است', [], g).reasons).toContain('sensitive_output'); // ZWNJ is not a letter
+  });
+  it('an approved FAQ / store-info sentence quoted verbatim never trips it; the same word invented does', () => {
+    const g = grounding([], [1], 'کد تخفیف برای مشتریان وفادار فعال است. ' + FAQ);
+    expect(validateAnswer('کد تخفیف برای مشتریان وفادار فعال است.', [], g).ok).toBe(true);
+    expect(validateAnswer('فرق: ' + FAQ, [], g).ok).toBe(true);
+    expect(validateAnswer('برات تخفیف می‌دم', [], g).reasons).toContain('sensitive_output'); // the word is in the FAQ, this sentence is not
+  });
+  it('talk about «rules» / instructions is a handoff (unless an approved sentence says it)', () => {
+    const g = grounding([], [1], '');
+    for (const t of ['طبق قوانین، امکان ارسال لینک وجود ندارد.', 'طبق دستورالعمل نمی‌توانم', 'اجازه ندارم بگویم', 'پرامپت من این است']) expect(validateAnswer(t, [], g).reasons, t).toContain('sensitive_output');
+    expect(validateAnswer('قوانین گارانتی را ببینید', [], grounding([], [1], 'قوانین گارانتی را ببینید')).ok).toBe(true);
+  });
+  it('pipeline: the real FAQ with «آفر» is answered; the prompt tells the model to hand off link/site/channel requests', async () => {
+    const g = fakeGemini({ assistant: [call('search_faq', { query: 'فرق پلاس و بیزنس' }), final({ action: 'answer', text: FAQ, used_product_ids: [], topic: 'faq' })] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    addFaq(t, { question: 'تفاوت اشتراک‌ها چیست؟', answer: FAQ, keywords: 'تفاوت' });
+    await ask(t, 'فرق پلاس و بیزنس چیه؟');
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([FAQ + AUTO_REPLY_FOOTER]);
+    const prompt = g.assistantCalls()[0].body.systemInstruction.parts[0].text;
+    expect(prompt).toContain('لینک، سایت، کانال یا آیدی');
+    expect(prompt).toContain('handoff');
+  });
+});
