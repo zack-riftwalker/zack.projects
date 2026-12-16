@@ -413,6 +413,8 @@ export interface RunOpts {
   count?: boolean;
   /** Date.now() when the customer's message arrived: the whole run ends RUN_DEADLINE_MS after it */
   startedAt?: number;
+  /** calls to keep free for what follows the run (default RESERVE; callers that still have work to do raise it) */
+  reserve?: number;
 }
 
 /** Runs the whole pipeline for one customer message. Never throws; every failure is a handoff. Sends nothing. */
@@ -423,7 +425,8 @@ export async function runAssistant(app: MonshiApp, question: string, chatId: num
     return handoff('injection');
   }
   const budget = app.apps.budget;
-  if (budget.remaining() < MIN_BUDGET) return handoff('budget'); // before counting: a run that never starts is not a run
+  const reserve = Math.max(RESERVE, opts.reserve ?? 0);
+  if (budget.remaining() < reserve + (MIN_BUDGET - RESERVE)) return handoff('budget'); // before counting: a run that never starts is not a run
   if (opts.count) {
     const blocked = await takeRun(app, chatId);
     if (blocked) return handoff(blocked);
@@ -443,7 +446,7 @@ export async function runAssistant(app: MonshiApp, question: string, chatId: num
     let finalText = '';
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
       // never eat into what the rest of the message handling (send, marks, the owner's notification) needs
-      if (budget.remaining() < RESERVE + 1) return handoff('budget', c.calls);
+      if (budget.remaining() < reserve + 1) return handoff('budget', c.calls);
       if (timeLeft() < MIN_CALL_MS) return handoff('deadline', c.calls);
       const body = {
         systemInstruction: { parts: [{ text: system }] }, contents,
@@ -452,13 +455,13 @@ export async function runAssistant(app: MonshiApp, question: string, chatId: num
       };
       let data;
       try {
-        data = await post(app, `/models/${model}:generateContent`, body, Math.min(ASSISTANT_TIMEOUT_MS, timeLeft()));
+        data = await post(app, `/models/${model}:generateContent`, body, Math.min(ASSISTANT_TIMEOUT_MS, timeLeft()), reserve);
       } catch (err: any) {
         // 429 / 5xx: this round once more on the fallback model, which then serves the rest of the run
-        if (model === FALLBACK_GENERATION_MODEL || !isRetriable(err) || budget.remaining() < RESERVE + 1 || timeLeft() < MIN_CALL_MS) throw err;
+        if (model === FALLBACK_GENERATION_MODEL || !isRetriable(err) || budget.remaining() < reserve + 1 || timeLeft() < MIN_CALL_MS) throw err;
         console.warn(`⚠️ [Assistant] ${model} failed (${err?.status ?? err?.name ?? err?.message}); retrying on ${FALLBACK_GENERATION_MODEL}`);
         model = FALLBACK_GENERATION_MODEL;
-        data = await post(app, `/models/${model}:generateContent`, body, Math.min(ASSISTANT_TIMEOUT_MS, timeLeft()));
+        data = await post(app, `/models/${model}:generateContent`, body, Math.min(ASSISTANT_TIMEOUT_MS, timeLeft()), reserve);
       }
       const parts: any[] = data?.candidates?.[0]?.content?.parts ?? [];
       const fcs = parts.filter((p) => p.functionCall);
@@ -472,7 +475,7 @@ export async function runAssistant(app: MonshiApp, question: string, chatId: num
       for (const [i, { functionCall: fc }] of fcs.entries()) {
         let result: unknown;
         if (i >= MAX_CALLS_PER_ROUND || executed >= MAX_CALLS_PER_RUN) result = { error: 'too many calls' };
-        else if (budget.remaining() < RESERVE) {
+        else if (budget.remaining() < reserve) {
           result = { error: 'budget' };
           out = true;
         } else {
@@ -509,9 +512,16 @@ const toolList = (r: AssistantResult): string => r.tools.map((t) => t.name).join
  * Runs the assistant for a customer message and, for a validated answer, hands the text to `deliver` (which sends it).
  * true = the customer got the answer. One log line per run.
  */
-export async function assistantAnswer(app: MonshiApp, question: string, chatId: number, deliver: (text: string) => Promise<boolean>, startedAt?: number): Promise<boolean> {
-  const r = await runAssistant(app, question, chatId, { count: true, startedAt });
+export async function assistantAnswer(app: MonshiApp, question: string, chatId: number, deliver: (text: string) => Promise<boolean>, startedAt?: number, reserve?: number): Promise<boolean> {
+  const r = await runAssistant(app, question, chatId, { count: true, startedAt, reserve });
   const sent = r.action === 'answer' && (await deliver(r.text));
   console.log(`🤖 [Assistant] topic=${r.topic ?? '-'} tools=${toolList(r)} validator=${r.verdict ? (r.verdict.ok ? 'ok' : 'fail(' + r.verdict.reasons.join('|') + ')') : '-'} → ${sent ? 'sent' : 'handoff' + (r.why ? ' (' + r.why + ')' : '')}`);
   return sent;
+}
+
+/** FNV-1a of the whole normalised text (the dedup key of an assistant answer must tell different questions apart). */
+export function hashText(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(36) + s.length.toString(36);
 }

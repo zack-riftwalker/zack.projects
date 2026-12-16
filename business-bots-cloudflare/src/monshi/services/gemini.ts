@@ -174,7 +174,7 @@ export const KEY_RETRY_RESERVE = 10;
  * gets a 429 cools for a minute. If all keys are cooling it is ONE call, with the key whose cooldown ends soonest.
  * With one key nothing changes. Keys are only ever named «key N» in logs.
  */
-export async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+export async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS, keyRetryReserve = KEY_RETRY_RESERVE): Promise<any> {
   const keys = app.cfg.geminiKeys;
   if (keys.length <= 1) return postOnce(app, keys[0] ?? app.cfg.geminiKey!, path, body, timeoutMs);
   const now = app.apps.now().getTime();
@@ -187,7 +187,7 @@ export async function post(app: MonshiApp, path: string, body: unknown, timeoutM
     } catch (err: any) {
       if (err?.status !== 429) throw err;
       rateLimitedUntil.set(key, now + KEY_COOLDOWN_MS);
-      if (i === order.length - 1 || app.apps.budget.remaining() < KEY_RETRY_RESERVE + 1) throw err; // +1: the retry itself takes one
+      if (i === order.length - 1 || app.apps.budget.remaining() < keyRetryReserve + 1) throw err; // +1: the retry itself takes one
       console.warn(`⚠️ [Gemini] HTTP 429 on key ${keys.indexOf(key) + 1}, retrying with key ${keys.indexOf(order[i + 1]) + 1}`);
     }
   }

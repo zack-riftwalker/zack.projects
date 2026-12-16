@@ -15,7 +15,7 @@ import type { MonshiCtx } from '../types';
 import { notifyAll } from './common';
 import { isEitaaChat } from '../eitaa/client';
 import { autoReplyText } from '../autoLabel';
-import { assistantAnswer, isAssistantOn, MIN_BUDGET } from '../services/assistant';
+import { assistantAnswer, hashText, isAssistantOn, MIN_BUDGET } from '../services/assistant';
 
 const replaceSalesBot = async (app: MonshiApp, text: string | null) =>
   (text || '').replaceAll('{sales_bot}', (await app.ctx.getSetting('sales_bot')) || '');
@@ -166,13 +166,6 @@ async function tryAssistant(app: MonshiApp, chatId: number, messageId: number, b
   await app.db.markMessageAnswered(chatId, messageId, 'assistant');
   await markRead(app, bcid, chatId, messageId);
   return true;
-}
-
-/** FNV-1a of the whole normalised text (the dedup key must tell different questions apart). */
-function hashText(s: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
-  return (h >>> 0).toString(36) + s.length.toString(36);
 }
 
 /** Generic «use the sales bot» answer for price questions without an FAQ. true = handled. */

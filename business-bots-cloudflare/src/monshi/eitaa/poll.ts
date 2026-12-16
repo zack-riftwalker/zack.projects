@@ -101,7 +101,7 @@ export async function pollEitaa(app: MonshiApp, reserve = CRON_RESERVE): Promise
       // Eitaa's own send time vs now: shows how much of a slow reply is Eitaa's delay and how much is ours
       if (m._ === 'message' && !m.pFlags?.out && m.date) console.log('📥 [Eitaa] message seen ' + Math.round(app.apps.now().getTime() / 1000 - m.date) + 's after it was sent');
       // not delivered to anyone: keep it for the next minute
-      if (!(await handleMessage(app, s, m, users, auto))) return void (await updateSession(app, s, { lastId: s.lastId }));
+      if (!(await handleMessage(app, s, m, users, auto, reserve))) return void (await updateSession(app, s, { lastId: s.lastId }));
       s.lastId = m.id;
     }
     await updateSession(app, s, { pts: next.pts, date: next.date, qts: next.qts, lastId: s.lastId });
@@ -124,7 +124,7 @@ export async function resetCursor(app: MonshiApp, s: EitaaSession): Promise<void
 const mayBeKeyword = (text: unknown): boolean => typeof text === 'string' && !!text.trim() && normalizeKeyword(text).split(' ').length <= 3;
 
 /** false = a customer message that reached no staff account (its row is removed so the next poll retries it). */
-async function handleMessage(app: MonshiApp, s: EitaaSession, m: any, users: Map<string, any>, auto: AutoState | null): Promise<boolean> {
+async function handleMessage(app: MonshiApp, s: EitaaSession, m: any, users: Map<string, any>, auto: AutoState | null, reserve = 0): Promise<boolean> {
   const meId = s.me.id;
   // private chats with real users only (no groups/channels, service messages or «saved messages»)
   if (m._ !== 'message' || m.peer_id?._ !== 'peerUser') return true;
@@ -163,7 +163,7 @@ async function handleMessage(app: MonshiApp, s: EitaaSession, m: any, users: Map
   const name = [user?.first_name, user?.last_name].filter(Boolean).join(' ') || null;
   const { customer, isNew } = await app.db.upsertCustomer(chatId, null, user?.username ?? null, name);
   // never throws; a failed auto-reply must not hold back the notification
-  let reason = (await autoReply(app, auto, { chatId, text, type, isNew, customer })) ?? 'پیام جدید';
+  let reason = (await autoReply(app, auto, { chatId, text, type, isNew, customer, messageId: m.id, reserve })) ?? 'پیام جدید';
   let photo: InputFile | undefined;
   const paid = await receiptProduct(app, auto, chatId, type).catch(() => null);
   if (paid) {

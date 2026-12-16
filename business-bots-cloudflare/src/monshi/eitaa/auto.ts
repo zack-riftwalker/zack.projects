@@ -12,12 +12,17 @@ import {
 } from './menu';
 import { sendEitaaText } from './poll';
 import { withAutoFooter } from '../autoLabel';
+import { assistantAnswer, hashText, isAssistantOn, MIN_BUDGET, RESERVE } from '../services/assistant';
+import { normalizeText } from '../normalize';
 
 export const MAX_AUTO_REPLIES_PER_HOUR = 10;
 const HOUR_MS = 3600 * 1000;
 
 /** What one poll needs to answer customers; null = the feature is off (switch, global automation, or no store). */
-export interface AutoState { products: EitaaProduct[]; greeting: string }
+export interface AutoState { products: EitaaProduct[]; greeting: string; /** assistant runs started in this poll (the poll is serial: it must not stall on one message after another) */ assistantRuns?: number }
+
+/** at most this many assistant runs per poll invocation */
+export const MAX_ASSISTANT_RUNS_PER_POLL = 2;
 
 export async function loadAutoState(app: MonshiApp): Promise<AutoState | null> {
   if ((await app.ctx.getSetting('eitaa_auto_enabled')) !== '1') return null;
@@ -94,7 +99,7 @@ async function sendStored(app: MonshiApp, chatId: number, built: Built): Promise
  */
 export async function autoReply(
   app: MonshiApp, state: AutoState | null,
-  msg: { chatId: number; text: string | null; type: string; isNew: boolean; customer: Parameters<typeof rules.isChatPaused>[0] },
+  msg: { chatId: number; text: string | null; type: string; isNew: boolean; customer: Parameters<typeof rules.isChatPaused>[0]; messageId?: number; reserve?: number },
 ): Promise<string | null> {
   let reason: string | null = null;
   try {
@@ -118,6 +123,7 @@ export async function autoReply(
     const since = utcIsoNow(new Date(app.apps.now().getTime() - HOUR_MS));
     let room = MAX_AUTO_REPLIES_PER_HOUR - (await app.db.countOutSince(msg.chatId, since));
     const sent: string[] = [];
+    let sendFailed = false;
     for (const item of plan) {
       if (room <= 0) break;
       if (item.key === 'eitaa_menu' && sent.includes('منو')) continue; // the 24 h menu just went out
@@ -128,11 +134,14 @@ export async function autoReply(
       } catch (err: any) {
         console.error('❌ [Eitaa] auto-reply ' + item.key + ' failed:', err?.message ?? err);
         await claim.release();
+        sendFailed = true;
         break;
       }
       room--;
       sent.push(item.label);
     }
+    // nothing like a keyword matched, the chat is not paused: the grounded assistant may answer (off by default: /assistant on)
+    if (!kw && !paused && !sendFailed && room > 0 && (await tryAssistantEitaa(app, state, msg))) sent.push('دستیار هوشمند');
     return reason ?? (sent.length ? '🤖 جواب خودکار رفت: ' + sent.join('، ') : null);
   } catch (err: any) {
     console.error('❌ [Eitaa] auto-reply failed:', err?.message ?? err);
@@ -165,4 +174,47 @@ export async function ownerCommand(app: MonshiApp, state: AutoState | null, chat
     console.error('❌ [Eitaa] owner keyword failed:', err?.message ?? err);
     return false;
   }
+}
+
+/**
+ * The grounded assistant for an Eitaa customer — the same steps as Telegram's tryAssistant: assistant on, enough budget,
+ * claim the answer (same question within the cooldown = not answered twice, released on handoff or a failed send), run,
+ * send through sendStored (so the label is applied), mark answered. Chat ids can't collide with Telegram's: Eitaa chats
+ * are stored as -userId (eitaaChatId), Telegram ones are positive, so the per-chat tool and counters never cross.
+ * Budget: what the rest of this message (the owner's notification: topics worst case 4 per staff account, the cursor write)
+ * and of the cron tick (`reserve`) still need is kept free; too little left → silently the old behaviour.
+ * true = the customer got the answer.
+ */
+async function tryAssistantEitaa(
+  app: MonshiApp, state: AutoState,
+  msg: { chatId: number; text: string | null; messageId?: number; reserve?: number },
+): Promise<boolean> {
+  const text = msg.text;
+  if (!text || (state.assistantRuns ?? 0) >= MAX_ASSISTANT_RUNS_PER_POLL || !(await isAssistantOn(app))) return false;
+  const reserve = Math.max(RESERVE, (msg.reserve ?? 0) + app.cfg.allNotifyIds.length * 4 + 4);
+  if (app.apps.budget.remaining() < reserve + (MIN_BUDGET - RESERVE)) return false;
+  const startedAt = Date.now();
+  const claim = await rules.claimAutoReply(app, msg.chatId, 'assistant:' + hashText(normalizeText(text).toLowerCase()));
+  if (!claim) return false; // answered a moment ago: the owner's notification still goes out
+  state.assistantRuns = (state.assistantRuns ?? 0) + 1;
+  let sent = false;
+  try {
+    sent = await assistantAnswer(app, text, msg.chatId, async (answer) => {
+      try {
+        await sendStored(app, msg.chatId, plain(answer));
+        return true;
+      } catch (err: any) {
+        console.error('❌ [Eitaa] assistant answer failed to send:', err?.message ?? err);
+        return false;
+      }
+    }, startedAt, reserve);
+  } catch (err: any) {
+    console.error('❌ [Eitaa] assistant failed:', err?.message ?? err);
+  }
+  if (!sent) {
+    await claim.release().catch(() => {});
+    return false;
+  }
+  if (msg.messageId) await app.db.markMessageAnswered(msg.chatId, msg.messageId, 'assistant').catch(() => {});
+  return true;
 }
