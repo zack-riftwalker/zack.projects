@@ -5,7 +5,7 @@ import { q } from '../helpers/seed';
 import { CUST, addFaq, answeredBy, connect, fakeGemini, getSetting, rawBusinessReplies, setHours, setSetting } from '../helpers/monshi';
 import { AUTO_REPLY_FOOTER } from '../../src/monshi/autoLabel';
 import { MonshiDb } from '../../src/monshi/db';
-import { DEFAULT_DAILY_CAP, extractPrices, hasCardNumber, redactCards, runAssistant, isInjectionAttempt, isSensitiveQuery, storeInfoError, validateAnswer, type Grounding } from '../../src/monshi/services/assistant';
+import { availabilityClaims, DEFAULT_DAILY_CAP, extractPrices, hasCardNumber, redactCards, runAssistant, isInjectionAttempt, isSensitiveQuery, storeInfoError, validateAnswer, type Grounding } from '../../src/monshi/services/assistant';
 import { GENERATION_MODEL } from '../../src/monshi/services/gemini';
 
 const fa = (n: number) => n.toLocaleString('fa-IR');
@@ -851,5 +851,37 @@ describe('gemini: up to three API keys', () => {
     expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
     expect(q(t.monshiDb, 'SELECT COUNT(*) AS n FROM unanswered')[0].n).toBeGreaterThan(0);
     expect(t.tg.texts(OWNER.id).length).toBeGreaterThan(0);
+  });
+});
+
+describe('assistant: availability words are whole words, quoted text exempt', () => {
+  const INFO = 'خرید، مشاهده‌ی قیمت و موجودی از طریق ربات فروشگاه انجام می‌شود.';
+  it('the real store_info sentence quoted → passes; «موجودی» alone is no claim', () => {
+    const g = grounding([], [], INFO);
+    g.productIds.clear();
+    expect(validateAnswer(INFO, [], g).ok).toBe(true);
+    expect(validateAnswer('موجودی را از ربات ببینید', [], grounding([], [], '')).reasons).not.toContain('availability_mismatch');
+    expect(availabilityClaims('موجودی', '')).toEqual({ positive: false, negative: false });
+    expect(availabilityClaims('موجود است', '').positive).toBe(true);
+    expect(availabilityClaims('گارانتی هست', '').positive).toBe(false); // «هست» is not a stock word
+  });
+  it('quoted claims pass, the same words invented do not', () => {
+    const g = grounding([], [], 'اکانت‌های پلاس همیشه در دسترس هستند و معمولاً موجود است.');
+    expect(availabilityClaims('اکانت‌های پلاس همیشه در دسترس هستند', g.quotable).positive).toBe(false);
+    expect(availabilityClaims('کلود در دسترس است', g.quotable).positive).toBe(true);
+  });
+  it('still blocked: an unavailable product called «موجود است», «بله داریم» with no tool, a negative claim about an available product', () => {
+    expect(validateAnswer('کلود موجود است', [2], grounding([], [2], '', [2])).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('بله داریم', [], grounding([], [])).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('کلود موجود نیست', [1], grounding([], [1])).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('کلود ناموجود است', [2], grounding([], [2], '', [2])).ok).toBe(true);
+  });
+  it('pipeline: «پرداخت چجوریه؟» quotes the store info with no tools and is sent', async () => {
+    const g = fakeGemini({ assistant: [final({ action: 'answer', text: INFO, used_product_ids: [], topic: 'policy' })] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    setSetting(t, 'store_info', INFO + ' تحویل ۱۰ دقیقه.');
+    await ask(t, 'پرداخت چجوریه؟');
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([INFO + AUTO_REPLY_FOOTER]);
   });
 });

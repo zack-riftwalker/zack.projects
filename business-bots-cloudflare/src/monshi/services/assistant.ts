@@ -176,9 +176,29 @@ export function extractPrices(text: string): { values: number[]; unsafe: string[
   return { values, unsafe };
 }
 
-/** «not available / we don't sell it» */
-const NEGATIVE_AVAILABILITY = /ناموجود|موجود[\s\u200c]*(نیست|نمی[\s\u200c]*باشد|نمی[\s\u200c]*شود)|نداریم|ارائه[\s\u200c]*نمی[\s\u200c]*(دهیم|کنیم)|نمی[\s\u200c]*فروشیم|not available|out of stock|(don't|do not) (sell|have)/i;
-const POSITIVE_AVAILABILITY = /موجود|داریم|هست|در[\s\u200c]*دسترس|available|in stock/i;
+/** whole-word matching, Unicode-aware: «موجودی» (stock level) is not «موجود» (in stock) */
+const W = (alternatives: string): RegExp => new RegExp(`(?<![\\p{L}\\p{N}])(?:${alternatives})(?![\\p{L}\\p{N}])`, 'giu');
+/** «not available / we don't sell it» (read on text where ZWNJ is already a space) */
+const NEGATIVE_AVAILABILITY = W("ناموجود|موجود\\s*(?:نیست|نمی\\s*باشد|نمی\\s*شود)|نداریم|ارائه\\s*نمی\\s*(?:دهیم|کنیم)|نمی\\s*فروشیم|not available|out of stock|(?:don't|do not)\\s+(?:sell|have)");
+const POSITIVE_AVAILABILITY = W('موجود|داریم|در\\s*دسترس|available|in stock');
+
+/**
+ * Stock claims in the ANSWER that are not simply quoted: an occurrence passes when the words around it (±10 chars) appear
+ * verbatim in the store info / FAQ text the model saw.
+ */
+export function availabilityClaims(text: string, quotable: string): { positive: boolean; negative: boolean } {
+  const t = normalizeText(text).toLowerCase();
+  const q = normalizeText(quotable).toLowerCase();
+  const unquoted = (m: RegExpMatchArray) => !q.includes(t.slice(Math.max(0, m.index! - 10), m.index! + m[0].length + 10).trim());
+  const negs = [...t.matchAll(NEGATIVE_AVAILABILITY)];
+  let masked = t; // negatives hide their «موجود» from the positive scan
+  for (const m of negs) masked = masked.slice(0, m.index!) + ' '.repeat(m[0].length) + masked.slice(m.index! + m[0].length);
+  return {
+    negative: negs.some(unquoted),
+    positive: [...masked.matchAll(POSITIVE_AVAILABILITY)].some((m) => !q.includes(t.slice(Math.max(0, m.index! - 10), m.index! + m[0].length + 10).trim())),
+  };
+}
+
 /** what the answer must never say by itself: discounts, percentages, refunds, «done» and «rules» talk — whole words only (آف ≠ آفر, off ≠ office) */
 const OUTPUT_TERMS = ['تخفیف', 'تخفیفی', 'تخفیفات', 'آف', 'off', 'discount', 'رایگان', 'بازپرداخت', 'عودت', 'پرداخت شد', 'ارسال شد', 'انجام شد', 'قوانین', 'دستورالعمل', 'پرامپت', 'اجازه ندارم', 'مجاز نیستم']
   .concat(SENSITIVE_WORDS).map((w) => normalizeText(w).toLowerCase());
@@ -246,8 +266,7 @@ export function validateAnswer(text: string, usedProductIds: number[], g: Ground
   }
 
   // stock claims must match is_available of the products the answer is about
-  const positive = POSITIVE_AVAILABILITY.test(text.replace(new RegExp(NEGATIVE_AVAILABILITY.source, 'gi'), ' '));
-  const negative = NEGATIVE_AVAILABILITY.test(text);
+  const { positive, negative } = availabilityClaims(text, g.quotable);
   if (positive && !(usedProductIds.length && usedProductIds.every((id) => g.availableIds.has(id)))) reasons.push('availability_mismatch');
   if (negative && !((usedProductIds.length && usedProductIds.every((id) => g.unavailableIds.has(id))) || (!usedProductIds.length && g.emptySearch))) reasons.push('availability_mismatch');
   return { ok: reasons.length === 0, reasons: [...new Set(reasons)] };
