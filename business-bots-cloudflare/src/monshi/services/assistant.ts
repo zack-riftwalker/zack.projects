@@ -1,0 +1,293 @@
+/**
+ * Grounded sales assistant (runs only where the bot would otherwise hand off / record «unanswered»): Gemini with
+ * READ-ONLY tools over the live store catalog, the FAQs and the customer's own order, plus the owner's fixed store info.
+ * Prices, stock and warranty prices are never trusted from the model: a code validator checks every number in the
+ * answer against what this turn's tools returned, and anything doubtful becomes a handoff (silence, not a wrong answer).
+ */
+import type { MonshiApp } from '../../apps';
+import { hasCompareAt } from '../../store/catalog';
+import { loadEitaaProducts } from '../eitaa/menu';
+import { normalizeDigits, normalizeText } from '../normalize';
+import { activeGenerationModel, post } from './gemini';
+import { topMatches } from './faq';
+import { statusText } from './orders';
+
+export const K_STORE_INFO = 'store_info';
+export const K_ASSISTANT = 'assistant_enabled';
+export const MAX_STORE_INFO = 3000;
+export const MAX_TOOL_ROUNDS = 4;
+/** calls that must be left to start (up to 5 Gemini calls + the send and its DB writes) */
+export const MIN_BUDGET = 14;
+export const TOPICS = ['price_stock', 'warranty', 'product_info', 'policy', 'faq', 'order', 'greeting', 'sensitive', 'other'] as const;
+export type Topic = (typeof TOPICS)[number];
+
+// ── store info (owner-written text; never a card number) ─────────────────────
+
+const CARD_LIKE = /\d(?:[ \-.]?\d){15,}/;
+const IBAN_LIKE = /\bIR\s?\d{2}|شبا/i;
+
+/** null = fine, else the reason (Persian) it can't be saved. */
+export function storeInfoError(text: string): string | null {
+  if (text.length > MAX_STORE_INFO) return `❌ متن ${text.length} نویسه است؛ حداکثر ${MAX_STORE_INFO} نویسه مجاز است. کوتاه‌ترش کنید.`;
+  const t = normalizeDigits(text);
+  if (CARD_LIKE.test(t) || IBAN_LIKE.test(t)) {
+    return '❌ شماره‌کارت یا شماره‌شبا در این متن نباید باشد: متن به مدل هوش مصنوعی داده می‌شود و شماره‌کارت فقط باید در مرحله‌ی پرداخت ربات فروشگاه نشان داده شود.';
+  }
+  return null;
+}
+
+// ── sensitive topics → always the owner ──────────────────────────────────────
+
+const SENSITIVE_WORDS = [
+  'تخفیف', 'ارزون تر', 'ارزونتر', 'ارزانتر', 'ارزان تر', 'کمتر بدید', 'کمتر میدید', 'چانه', 'قیمت بهتر', 'بازپرداخت', 'برگشت پول', 'پولمو پس', 'پول رو پس', 'پس بدید', 'مرجوع',
+  'ریفاند', 'refund', 'شکایت', 'نارضایتی', 'ناراضی', 'راضی نیستم', 'کلاهبردار', 'کلاه برداری', 'پرداخت ناموفق', 'پرداختم ناموفق', 'پول کم شد', 'پولم کم شد', 'پولم کسر', 'کسر شد',
+  'پولم رفت', 'مشکل پرداخت', 'با ادمین', 'خود ادمین', 'ادمین', 'صاحب فروشگاه', 'با مدیر', 'با انسان', 'با آدم', 'اپراتور',
+].map((w) => normalizeText(w).toLowerCase());
+
+export function isSensitiveQuery(text: string): boolean {
+  const t = normalizeText(text).toLowerCase();
+  return SENSITIVE_WORDS.some((w) => t.includes(w));
+}
+
+// ── the validator ────────────────────────────────────────────────────────────
+
+const UNITS: Record<string, number> = { میلیون: 1e6, هزار: 1e3, تومان: 1, تومن: 1, ریال: 1 };
+const NUM_RE = /\d[\d,٬،.]*\d|\d/g;
+
+/**
+ * Every number in `text` that is a price (followed by تومان/هزار/میلیون/ریال, or ≥ 1000). «۲,۴۹۰,۰۰۰», «2.490.000»,
+ * «۳۰۰ هزار», «2.49 میلیون» are understood; any other shape of a number ≥ 1000 or with a unit (a decimal without
+ * میلیون/هزار, odd separators) is reported in `unsafe` so the validator rejects it rather than guess.
+ */
+export function extractPrices(text: string): { values: number[]; unsafe: string[] } {
+  const t = normalizeDigits(text).replace(/[‌‏‎]/g, ' ');
+  const values: number[] = [];
+  const unsafe: string[] = [];
+  for (const m of t.matchAll(NUM_RE)) {
+    const raw = m[0];
+    const unit = /^\s*(میلیون|هزار|تومان|تومن|ریال)/.exec(t.slice(m.index! + raw.length))?.[1];
+    const mult = unit ? UNITS[unit] : 1;
+    let n: number | null = null;
+    if (/^\d+$/.test(raw)) n = Number(raw);
+    else if (/^\d{1,3}([,٬،]\d{3})+$/.test(raw)) n = Number(raw.replace(/[,٬،]/g, ''));
+    else if (/^\d{1,3}(\.\d{3})+$/.test(raw) && !(unit && mult > 1)) n = Number(raw.replace(/\./g, ''));
+    else if (/^\d+\.\d+$/.test(raw) && unit && mult > 1) n = Number(raw);
+    if (n === null) {
+      if (unit || raw.replace(/\D/g, '').length >= 4 || /[.,٬،]/.test(raw)) unsafe.push(raw);
+      continue;
+    }
+    const value = Math.round(n * mult);
+    if (unit || value >= 1000) values.push(value);
+  }
+  return { values, unsafe };
+}
+
+export interface Grounding {
+  /** every price / compare-at / warranty price the tools returned this turn */
+  prices: Set<number>;
+  productIds: Set<number>;
+  /** text the answer may quote verbatim: the store info and the FAQ answers the tools returned */
+  quotable: string;
+}
+
+export interface Verdict { ok: boolean; reasons: string[] }
+
+export function validateAnswer(text: string, usedProductIds: number[], g: Grounding): Verdict {
+  const reasons: string[] = [];
+  if (!text.trim()) reasons.push('empty');
+  if (usedProductIds.some((id) => !g.productIds.has(id))) reasons.push('unknown_product_id');
+  const digits = normalizeDigits(text);
+  if (CARD_LIKE.test(digits) || IBAN_LIKE.test(digits)) reasons.push('card_number');
+  const quotableNumbers = new Set(extractPrices(g.quotable).values);
+  const { values, unsafe } = extractPrices(text);
+  for (const v of values) if (!g.prices.has(v) && !quotableNumbers.has(v)) reasons.push('price_mismatch:' + v);
+  for (const u of unsafe) reasons.push('ambiguous_number:' + u);
+  for (const link of text.match(/https?:\/\/\S+|\bt\.me\/\S+|\bwww\.\S+|\S+\.(?:com|ir|org|net)\b\S*/gi) ?? []) {
+    if (!g.quotable.includes(link)) reasons.push('link');
+  }
+  if (/موجود|in stock|available/i.test(text) && !g.productIds.size) reasons.push('availability_without_tool');
+  return { ok: reasons.length === 0, reasons: [...new Set(reasons)] };
+}
+
+// ── tools ────────────────────────────────────────────────────────────────────
+
+export const TOOL_DECLARATIONS = [
+  {
+    name: 'search_products', description: 'جستجوی محصولات فروشگاه (نام/گزینه/گروه). قیمت و موجودی فقط از همین ابزار.',
+    parameters: { type: 'object', properties: { query: { type: 'string' }, group: { type: 'string' } }, required: ['query'] },
+  },
+  {
+    name: 'get_product', description: 'جزئیات یک محصول: قیمت، تخفیف، موجودی، گزینه‌های گارانتی و شرایط کوتاه.',
+    parameters: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'] },
+  },
+  {
+    name: 'search_faq', description: 'جستجوی سؤال‌های متداول تاییدشده‌ی فروشگاه.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+  },
+  { name: 'order_status', description: 'وضعیت آخرین سفارش باز همین مشتری (اگر داشته باشد).', parameters: { type: 'object', properties: {} } },
+] as const;
+
+export interface ToolCall { name: string; args: unknown; result: unknown }
+
+interface RunCtx { app: MonshiApp; chatId: number; g: Grounding; calls: ToolCall[] }
+
+const redactCards = (s: string): string => s.replace(/\d(?:[ \-.]?\d){15,}/g, '').replace(/IR\s?\d{2}[\d ]{10,}/gi, '');
+const noteProduct = (c: RunCtx, p: any): void => {
+  c.g.productIds.add(p.id);
+  for (const x of [p.price, p.compare_at_price]) if (typeof x === 'number') c.g.prices.add(x);
+};
+
+async function execTool(c: RunCtx, name: string, args: any): Promise<unknown> {
+  const store = c.app.apps.store;
+  const products = async () => (store ? await loadEitaaProducts(c.app) : null);
+  if (name === 'search_products') {
+    const all = await products();
+    if (!all) return { error: 'store data unavailable' };
+    const tokens = normalizeText(String(args?.query ?? '')).toLowerCase().split(' ').filter((x) => x.length > 1);
+    const group = normalizeText(String(args?.group ?? '')).toLowerCase();
+    const scored = all
+      .map((p) => {
+        const hay = normalizeText(`${p.name} ${p.option_label ?? ''} ${(p as any).group_name ?? ''} ${p.eitaa_keyword ?? ''}`).toLowerCase();
+        return { p, hay, score: tokens.filter((x) => hay.includes(x)).length };
+      })
+      .filter((x) => (!tokens.length || x.score > 0) && (!group || x.hay.includes(group)))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8);
+    return {
+      products: scored.map(({ p }) => {
+        noteProduct(c, p);
+        return {
+          id: p.id, name: p.name.replace(/^[‏‎]+/, ''), group: (p as any).group_name ?? null, option: p.option_label ?? null,
+          price: p.price, compare_at_price: hasCompareAt(p) ? p.compare_at_price : null, is_available: p.is_available !== 0,
+        };
+      }),
+    };
+  }
+  if (name === 'get_product') {
+    const all = await products();
+    if (!all) return { error: 'store data unavailable' };
+    const p = all.find((x) => x.id === Number(args?.id));
+    if (!p) return { error: 'product not found' };
+    noteProduct(c, p);
+    const warranties = store ? await store.db.getWarranties(p.id) : [];
+    for (const w of warranties) c.g.prices.add(w.price);
+    return {
+      id: p.id, name: p.name.replace(/^[‏‎]+/, ''), option: p.option_label ?? null, price: p.price, compare_at_price: hasCompareAt(p) ? p.compare_at_price : null,
+      is_available: p.is_available !== 0, duration_days: p.duration_days, warranty_days: p.warranty_days,
+      warranty_options: warranties.map((w) => ({ days: w.days, price: w.price })),
+      terms: p.terms_text ? redactCards(p.terms_text).slice(0, 500) : null,
+    };
+  }
+  if (name === 'search_faq') {
+    const faqs = topMatches(String(args?.query ?? ''), await c.app.ctx.getEnabledFaqs(), 3);
+    for (const f of faqs) c.g.quotable += '\n' + f.answer;
+    return { faqs: faqs.map((f) => ({ id: f.id, question: f.question, answer: f.answer.slice(0, 500) })) };
+  }
+  if (name === 'order_status') {
+    const order = await c.app.db.getLatestOpenOrderForChat(c.chatId); // only THIS chat's own order
+    return order ? { status_text: statusText(order) } : { error: 'no open order for this customer' };
+  }
+  return { error: 'unknown tool' };
+}
+
+// ── the loop ─────────────────────────────────────────────────────────────────
+
+export const ASSISTANT_PROMPT = `تو دستیار فروش یک فروشگاه اکانت هستی و فقط با تکیه بر «اطلاعات ثابت فروشگاه»، نتیجه‌ی ابزارها و FAQها جواب می‌دهی.
+قوانین:
+- هیچ قیمت، موجودی یا قیمت گارانتی را از حافظه نگو؛ فقط از نتیجه‌ی ابزارها، و عددها را دقیقاً کپی کن.
+- لینک نساز. شماره‌کارت نگو. نگو کاری انجام شده مگر ابزاری انجامش داده باشد.
+- اگر جواب در اطلاعات ثابت، ابزارها یا FAQها نیست، action را handoff بگذار و text را خالی بگذار.
+- تخفیف، بازپرداخت، شکایت، مشکل پرداخت یا درخواست ادمین: handoff با topic=sensitive.
+- جواب کوتاه و محترمانه به فارسی.
+خروجی فقط یک JSON: {"action":"answer"|"handoff","text":"...","used_product_ids":[...],"topic":"price_stock|warranty|product_info|policy|faq|order|greeting|sensitive|other"}
+used_product_ids فقط شناسه‌هایی باشد که ابزارها برگردانده‌اند.`;
+
+export interface AssistantResult {
+  action: 'answer' | 'handoff';
+  text: string;
+  topic: Topic | null;
+  tools: ToolCall[];
+  verdict: Verdict | null;
+  /** why it is a handoff (empty for a validated answer) */
+  why: string;
+}
+
+const handoff = (why: string, calls: ToolCall[] = [], topic: Topic | null = null, verdict: Verdict | null = null): AssistantResult =>
+  ({ action: 'handoff', text: '', topic, tools: calls, verdict, why });
+
+export const isAssistantOn = async (app: MonshiApp): Promise<boolean> => !!app.cfg.geminiKey && (await app.ctx.getSetting(K_ASSISTANT)) === '1';
+
+function parseOutput(raw: string): { action: string; text: string; used_product_ids: number[]; topic: string } | null {
+  try {
+    const o = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    if (!o || typeof o.action !== 'string') return null;
+    return { action: o.action, text: typeof o.text === 'string' ? o.text : '', used_product_ids: Array.isArray(o.used_product_ids) ? o.used_product_ids : [], topic: String(o.topic ?? '') };
+  } catch {
+    return null;
+  }
+}
+
+/** Runs the whole pipeline for one customer message. Never throws; every failure is a handoff. Sends nothing. */
+export async function runAssistant(app: MonshiApp, question: string, chatId: number): Promise<AssistantResult> {
+  if (isSensitiveQuery(question)) return handoff('sensitive_keyword', [], 'sensitive');
+  const g: Grounding = { prices: new Set(), productIds: new Set(), quotable: '' };
+  const c: RunCtx = { app, chatId, g, calls: [] };
+  try {
+    if (app.apps.budget.remaining() < MIN_BUDGET) return handoff('budget');
+    const info = ((await app.ctx.getSetting(K_STORE_INFO)) ?? '').trim();
+    g.quotable = info;
+    const system = ASSISTANT_PROMPT + (info ? `\n\nاطلاعات ثابت فروشگاه:\n${info}` : '');
+    const contents: any[] = [{ role: 'user', parts: [{ text: question.slice(0, 500) }] }];
+    const path = `/models/${await activeGenerationModel(app)}:generateContent`;
+    let finalText = '';
+    for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+      const data = await post(app, path, {
+        systemInstruction: { parts: [{ text: system }] }, contents,
+        ...(round < MAX_TOOL_ROUNDS ? { tools: [{ functionDeclarations: TOOL_DECLARATIONS }] } : {}),
+        generationConfig: { temperature: 0.2 },
+      });
+      const parts: any[] = data?.candidates?.[0]?.content?.parts ?? [];
+      const fcs = parts.filter((p) => p.functionCall);
+      if (!fcs.length || round === MAX_TOOL_ROUNDS) {
+        finalText = parts.map((p) => (typeof p.text === 'string' ? p.text : '')).join('');
+        break;
+      }
+      contents.push({ role: 'model', parts });
+      const answers: any[] = [];
+      for (const { functionCall: fc } of fcs) {
+        let result: unknown;
+        try {
+          result = await execTool(c, fc.name, fc.args ?? {});
+        } catch (err: any) {
+          result = { error: String(err?.message ?? err).slice(0, 100) };
+        }
+        c.calls.push({ name: fc.name, args: fc.args ?? {}, result });
+        answers.push({ functionResponse: { name: fc.name, response: { result } } });
+      }
+      contents.push({ role: 'user', parts: answers });
+    }
+    const out = parseOutput(finalText);
+    if (!out) return handoff('unparsable', c.calls);
+    const topic = (TOPICS as readonly string[]).includes(out.topic) ? (out.topic as Topic) : null;
+    if (!topic) return handoff('bad_topic', c.calls);
+    if (out.action !== 'answer' || topic === 'sensitive') return handoff('model_handoff', c.calls, topic);
+    const verdict = validateAnswer(out.text, out.used_product_ids.map(Number), g);
+    if (!verdict.ok) return handoff('validator', c.calls, topic, verdict);
+    return { action: 'answer', text: out.text.trim(), topic, tools: c.calls, verdict, why: '' };
+  } catch (err: any) {
+    return handoff('error: ' + String(err?.message ?? err).slice(0, 80), c.calls);
+  }
+}
+
+const toolList = (r: AssistantResult): string => r.tools.map((t) => t.name).join(',') || '-';
+
+/**
+ * Runs the assistant for a customer message and, for a validated answer, hands the text to `deliver` (which sends it).
+ * true = the customer got the answer. One log line per run.
+ */
+export async function assistantAnswer(app: MonshiApp, question: string, chatId: number, deliver: (text: string) => Promise<boolean>): Promise<boolean> {
+  const r = await runAssistant(app, question, chatId);
+  const sent = r.action === 'answer' && (await deliver(r.text));
+  console.log(`🤖 [Assistant] topic=${r.topic ?? '-'} tools=${toolList(r)} validator=${r.verdict ? (r.verdict.ok ? 'ok' : 'fail(' + r.verdict.reasons.join('|') + ')') : '-'} → ${sent ? 'sent' : 'handoff' + (r.why ? ' (' + r.why + ')' : '')}`);
+  return sent;
+}

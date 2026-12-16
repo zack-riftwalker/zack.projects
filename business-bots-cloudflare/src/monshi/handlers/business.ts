@@ -15,6 +15,7 @@ import type { MonshiCtx } from '../types';
 import { notifyAll } from './common';
 import { isEitaaChat } from '../eitaa/client';
 import { autoReplyText } from '../autoLabel';
+import { assistantAnswer, isAssistantOn } from '../services/assistant';
 
 const replaceSalesBot = async (app: MonshiApp, text: string | null) =>
   (text || '').replaceAll('{sales_bot}', (await app.ctx.getSetting('sales_bot')) || '');
@@ -132,6 +133,19 @@ async function sendAutoReplyOnce(
   await app.db.markMessageAnswered(chatId, messageId, answeredBy, faqId);
   await markRead(app, bcid, chatId, messageId);
   return claim ? 'sent' : 'repeat';
+}
+
+/**
+ * The grounded assistant (off by default: /assistant on) answers where the bot would otherwise hand off or record
+ * «unanswered». true = the customer got a validated answer (marked answered, read); false = carry on as before.
+ */
+async function tryAssistant(app: MonshiApp, chatId: number, messageId: number, bcid: string, text: string | null): Promise<boolean> {
+  if (!text || !(await isAssistantOn(app))) return false;
+  return assistantAnswer(app, text, chatId, async (answer) => {
+    const key = 'assistant:' + normalizeText(text).slice(0, 80);
+    const r = await sendAutoReplyOnce(app, chatId, messageId, bcid, key, answer, 'assistant');
+    return r !== 'failed';
+  });
 }
 
 /** Generic «use the sales bot» answer for price questions without an FAQ. true = handled. */
@@ -274,6 +288,7 @@ async function autoRespond(
       if (keywordMatch && keywordMatch.faq.id === geminiResult.faq?.id && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq))) {
         matchedFaq = keywordMatch.faq;
       } else {
+        if (midBand && (await tryAssistant(app, chatId, msg.message_id, bcid, text))) return false;
         // mid-band price question without an FAQ → point to the sales bot instead of notifying the owner
         if (midBand && text && faq.isPriceQuery(normalizeText(text))) {
           if (await sendPriceFallback(app, chatId, msg.message_id, bcid)) return false;
@@ -312,6 +327,7 @@ async function autoRespond(
 
   // no match → record for repeated-unanswered detection
   if (text) {
+    if (await tryAssistant(app, chatId, msg.message_id, bcid, text)) return false;
     await app.db.recordUnanswered(chatId, text, normalizeText(text), messageRowId);
     // price question without an FAQ → point to the sales bot
     if (faq.isPriceQuery(normalizeText(text))) {

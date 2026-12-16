@@ -54,10 +54,13 @@ export function fakeGemini(opts: {
   failModels?: string[];
   /** answers of the «does this FAQ answer the message» check, consumed in order (default: all true); an Error = the call fails */
   relevance?: Array<boolean | Error>;
+  /** the assistant's Gemini turns (generateContent with the assistant prompt), consumed in order: the `parts` array of each reply */
+  assistant?: Array<any[] | Error>;
 } = {}) {
   const calls: { url: string; model?: string; body: any }[] = [];
   const decisions = [...(opts.decisions ?? [])];
   const relevance = [...(opts.relevance ?? [])];
+  const assistant = [...(opts.assistant ?? [])];
   const fetchImpl = (async (input: any, init?: any) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(init.body) : undefined;
@@ -72,6 +75,11 @@ export function fakeGemini(opts: {
       if (opts.failEmbeddings) return json({ error: 'boom' }, 500);
       return json({ embedding: { values: [1, 0, 0] } });
     }
+    if (url.includes(':generateContent') && body?.systemInstruction?.parts?.[0]?.text?.includes('دستیار فروش')) {
+      const a = assistant.shift();
+      if (!a || a instanceof Error) return json({ error: a?.message ?? 'no scripted assistant reply' }, 500);
+      return json({ candidates: [{ content: { role: 'model', parts: a } }] });
+    }
     if (url.includes(':generateContent') && body?.generationConfig?.responseJsonSchema?.properties?.relevant) {
       const r = relevance.length ? relevance.shift()! : true;
       if (r instanceof Error) return json({ error: r.message }, 500);
@@ -85,5 +93,5 @@ export function fakeGemini(opts: {
     }
     return json({}, 404);
   }) as typeof fetch;
-  return { fetch: fetchImpl, calls, generateCalls: () => calls.filter((c) => c.url.includes(':generateContent') && !c.body?.generationConfig?.responseJsonSchema?.properties?.relevant), relevanceCalls: () => calls.filter((c) => c.body?.generationConfig?.responseJsonSchema?.properties?.relevant), embedCalls: () => calls.filter((c) => c.url.includes('mbedContent')) };
+  return { fetch: fetchImpl, calls, assistantCalls: () => calls.filter((c) => c.body?.systemInstruction?.parts?.[0]?.text?.includes('دستیار فروش')), generateCalls: () => calls.filter((c) => c.url.includes(':generateContent') && !c.body?.systemInstruction?.parts?.[0]?.text?.includes('دستیار فروش') && !c.body?.generationConfig?.responseJsonSchema?.properties?.relevant), relevanceCalls: () => calls.filter((c) => c.body?.generationConfig?.responseJsonSchema?.properties?.relevant), embedCalls: () => calls.filter((c) => c.url.includes('mbedContent')) };
 }

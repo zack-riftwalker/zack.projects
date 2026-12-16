@@ -142,7 +142,7 @@ export async function activeGenerationModel(app: MonshiApp): Promise<string> {
   return app.apps.now().getTime() < until ? FALLBACK_GENERATION_MODEL : GENERATION_MODEL;
 }
 
-async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+export async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
   app.apps.budget.take();
   const res = await app.apps.fetch(BASE_URL + path, {
     method: 'POST',

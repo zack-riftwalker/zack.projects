@@ -12,6 +12,7 @@ import * as faqAdmin from './handlers/faqAdmin';
 import * as faqLearnAdmin from './handlers/faqLearnAdmin';
 import * as orderAdmin from './handlers/orderAdmin';
 import * as eitaaAdmin from './handlers/eitaaAdmin';
+import * as assistantAdmin from './handlers/assistantAdmin';
 import * as mirrorAdmin from './handlers/mirrorAdmin';
 import type { MonshiCtx, MonshiSession } from './types';
 
@@ -122,6 +123,9 @@ export function createMonshiBot(app: MonshiApp, botInfo: UserFromGetMe): Bot<Mon
     ['mirror_post', mirrorAdmin.cmdMirrorPost],
     ['mirror_last', mirrorAdmin.cmdMirrorLast],
     ['mirror_debug', mirrorAdmin.cmdMirrorDebug],
+    ['store_info', assistantAdmin.cmdStoreInfo],
+    ['assistant', assistantAdmin.cmdAssistant],
+    ['ask_test', assistantAdmin.cmdAskTest],
   ];
   for (const [name, handler] of commands) owner.command(name, async (ctx) => { await handler(ctx); });
 

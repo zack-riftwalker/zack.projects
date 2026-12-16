@@ -24,6 +24,9 @@ export const MONSHI_ADMIN_COMMANDS: { command: string; description: string }[] =
   { command: 'hours', description: '🕘 ساعت کاری' },
   { command: 'eitaa', description: '🔗 اتصال منشی به ایتا' },
   { command: 'mirror', description: '🔁 انتشار کانال تلگرام در ایتا' },
+  { command: 'store_info', description: '📝 اطلاعات فروشگاه برای دستیار هوشمند' },
+  { command: 'assistant', description: '🤖 روشن/خاموش دستیار فروش هوشمند' },
+  { command: 'ask_test', description: '🧪 آزمایش دستیار با یک سؤال' },
   { command: 'help', description: '❔ راهنما' },
   { command: 'cancel', description: '✖️ لغو کار نیمه‌تمام' },
 ];
