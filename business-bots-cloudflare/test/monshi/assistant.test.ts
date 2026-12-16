@@ -47,6 +47,15 @@ describe('assistant: validator', () => {
     expect(ok('بخر t.me/somebot').reasons).toContain('link');
     expect(validateAnswer('سلام', [99], grounding([])).reasons).toContain('unknown_product_id');
   });
+  it('negative availability («we don\'t have it») is fine after a search even with zero results; positive claims still need a product', () => {
+    const searched = { ...grounding([], []), searched: true };
+    for (const t of ['فعلاً کلاد نداریم', 'این محصول موجود نیست', 'کلاد را ارائه نمی‌دهیم', 'ناموجود است', 'کلاد رو نمی‌فروشیم']) expect(validateAnswer(t, [], searched), t).toMatchObject({ ok: true });
+    for (const t of ['فعلاً کلاد نداریم', 'ناموجود است']) expect(validateAnswer(t, [], grounding([], [])).reasons, t).toContain('availability_without_tool'); // no search at all
+    expect(validateAnswer('بله، موجود است', [], searched).reasons).toContain('availability_without_tool');
+    expect(validateAnswer('کلاد نداریم ولی GPT موجود است', [], searched).reasons).toContain('availability_without_tool');
+    expect(validateAnswer('کلاد نداریم ولی GPT موجود است', [1], { ...searched, productIds: new Set([1]) }).ok).toBe(true);
+  });
+
   it('an availability claim needs a product from a tool', () => {
     expect(validateAnswer('بله موجود است', [], grounding([], [])).reasons).toContain('availability_without_tool');
     expect(validateAnswer('بله موجود است', [1], grounding([], [1])).ok).toBe(true);
@@ -159,6 +168,74 @@ describe('assistant: pipeline', () => {
     expect(JSON.stringify(g.assistantCalls()[2].body.contents.at(-1))).toContain('unknown tool');
     expect(g.assistantCalls()[4].body.tools).toBeUndefined(); // the last round has no tools: it must answer
     expect(rawBusinessReplies(t, CUST.id)).toEqual(['سلام، چطور کمک کنم؟' + AUTO_REPLY_FOOTER]);
+  });
+
+  it('«do you sell X?» with no result: the assistant may say we don\'t (search_products was called)', async () => {
+    const g = fakeGemini({ assistant: [call('search_products', { query: 'Claude' }), answer('متأسفانه کلاد را ارائه نمی‌دهیم.', [], 'product_info')] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    q(t.storeDb, "DELETE FROM customer_products WHERE name = 'کلود'");
+    await ask(t, 'اکانت Claude میفروشید؟');
+    expect(rawBusinessReplies(t, CUST.id)).toEqual(['متأسفانه کلاد را ارائه نمی‌دهیم.' + AUTO_REPLY_FOOTER]);
+  });
+
+  it('search_faq with no keyword hit hands the model all enabled FAQs (max 15, 400 chars) and their text is quotable', async () => {
+    const g = fakeGemini({ assistant: [call('search_faq', { query: 'فرق پلاس و بیزنس' }), answer('پلاس ۲۰ دلار است.', [], 'faq')] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    for (let i = 0; i < 20; i++) addFaq(t, { question: `سؤال ${i}`, answer: i === 0 ? 'پلاس ۲۰ دلار است. ' + 'ی'.repeat(600) : 'جواب', keywords: `کلید${i}` });
+    await ask(t, 'فرق پلاس و بیزنس چیه؟');
+    const faqs = g.assistantCalls()[1].body.contents.at(-1).parts[0].functionResponse.response.result.faqs;
+    expect(faqs).toHaveLength(15);
+    expect(faqs[0].answer.length).toBe(400);
+    expect(rawBusinessReplies(t, CUST.id)).toHaveLength(1); // «۲۰» is under 1000 → fine; the FAQ text was quotable
+  });
+
+  it('search_faq keeps the top-3 path when there are keyword hits', async () => {
+    const g = fakeGemini({ assistant: [call('search_faq', { query: 'گارانتی ضمانت' }), answer('سلام', [], 'faq')] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    for (let i = 0; i < 6; i++) addFaq(t, { question: `سؤال ${i}`, answer: 'جواب', keywords: i < 5 ? 'گارانتی, ضمانت' : `کلید${i}` });
+    await ask(t, 'سلام');
+    expect(g.assistantCalls()[1].body.contents.at(-1).parts[0].functionResponse.response.result.faqs).toHaveLength(3);
+  });
+
+  it('uses a 20 s timeout for assistant calls', async () => {
+    const spy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const g = fakeGemini({ assistant: [answer('سلام', [], 'greeting')] });
+      const t = await setup(g);
+      setSetting(t, 'assistant_enabled', '1');
+      await ask(t);
+      expect(spy.mock.calls.some((c) => c[0] === 20_000)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('HTTP 429 / 5xx on the primary → that round is retried once on the fallback model, which serves the rest of the run', async () => {
+    for (const status of [429, 503]) {
+      const g = fakeGemini({ failModels: ['gemini-3.5-flash-lite'], failStatus: status, assistant: [call('search_products', { query: 'GPT' }), answer(`قیمت ${fa(2490000)} تومان`)] });
+      const t = await setup(g);
+      setSetting(t, 'assistant_enabled', '1');
+      await ask(t);
+      expect(g.assistantCalls().map((c) => c.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite']);
+      expect(rawBusinessReplies(t, CUST.id)).toHaveLength(1);
+    }
+  });
+
+  it('both models failing → handoff (no endless retries); a non-retriable error is not retried', async () => {
+    const g = fakeGemini({ failModels: ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'], failStatus: 429, assistant: [answer('نباید برسد')] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    await ask(t);
+    expect(g.assistantCalls()).toHaveLength(2);
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
+    const g2 = fakeGemini({ failModels: ['gemini-3.5-flash-lite'], failStatus: 400, assistant: [answer('نباید برسد')] });
+    const t2 = await setup(g2);
+    setSetting(t2, 'assistant_enabled', '1');
+    await ask(t2);
+    expect(g2.assistantCalls()).toHaveLength(1);
   });
 
   it('order_status only sees this chat\'s own open order', async () => {

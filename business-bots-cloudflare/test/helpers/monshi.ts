@@ -56,6 +56,8 @@ export function fakeGemini(opts: {
   relevance?: Array<boolean | Error>;
   /** the assistant's Gemini turns (generateContent with the assistant prompt), consumed in order: the `parts` array of each reply */
   assistant?: Array<any[] | Error>;
+  /** HTTP status of a failing model (failModels), default 503 */
+  failStatus?: number;
 } = {}) {
   const calls: { url: string; model?: string; body: any }[] = [];
   const decisions = [...(opts.decisions ?? [])];
@@ -76,6 +78,7 @@ export function fakeGemini(opts: {
       return json({ embedding: { values: [1, 0, 0] } });
     }
     if (url.includes(':generateContent') && body?.systemInstruction?.parts?.[0]?.text?.includes('دستیار فروش')) {
+      if (opts.failModels?.includes(model!)) return json({ error: 'limit' }, opts.failStatus ?? 503);
       const a = assistant.shift();
       if (!a || a instanceof Error) return json({ error: a?.message ?? 'no scripted assistant reply' }, 500);
       return json({ candidates: [{ content: { role: 'model', parts: a } }] });

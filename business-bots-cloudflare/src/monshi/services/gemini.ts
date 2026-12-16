@@ -150,7 +150,7 @@ export async function post(app: MonshiApp, path: string, body: unknown, timeoutM
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error('Gemini HTTP ' + res.status);
+  if (!res.ok) throw Object.assign(new Error('Gemini HTTP ' + res.status), { status: res.status });
   return res.json();
 }
 
