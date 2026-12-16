@@ -765,3 +765,68 @@ describe('assistant: output sensitivity false positives and link requests', () =
     expect(prompt).toContain('handoff');
   });
 });
+
+describe('gemini: up to three API keys', () => {
+  const answer = final({ action: 'answer', text: 'سلام', used_product_ids: [], topic: 'greeting' });
+  const withKeys = async (g: ReturnType<typeof fakeGemini>, keys: [string, string?, string?]) => {
+    const t = await setup(g);
+    (t.env as any).GEMINI_API_KEY = keys[0];
+    (t.env as any).GEMINI_API_KEY_2 = keys[1];
+    (t.env as any).GEMINI_API_KEY_3 = keys[2];
+    setSetting(t, 'assistant_enabled', '1');
+    return t;
+  };
+  const keysOf = (g: ReturnType<typeof fakeGemini>) => g.assistantCalls().map((c) => c.key);
+
+  it('k1 429 → k2 429 → k3 answers (same model, each key once)', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-a1', 't-a2'], assistant: [answer] });
+    const t = await withKeys(g, ['t-a1', 't-a2', 't-a3']);
+    await ask(t);
+    expect(g.assistantCalls().map((c) => [c.key, c.model])).toEqual([['t-a1', 'gemini-3.5-flash-lite'], ['t-a2', 'gemini-3.5-flash-lite'], ['t-a3', 'gemini-3.5-flash-lite']]);
+    expect(rawBusinessReplies(t, CUST.id)).toHaveLength(1);
+  });
+
+  it('cooled keys are skipped on the next request: it starts with the first non-cooling key', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-b1', 't-b2'], assistant: [answer, answer] });
+    const t = await withKeys(g, ['t-b1', 't-b2', 't-b3']);
+    await ask(t, 'سؤال یک');
+    await ask(t, 'سؤال دو');
+    expect(keysOf(g)).toEqual(['t-b1', 't-b2', 't-b3', 't-b3']);
+  });
+
+  it('all three 429: the error reaches the caller, the assistant goes to the fallback model, which makes ONE call (all cooling → the key whose cooldown ends soonest = the first)', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-c1', 't-c2', 't-c3'], assistant: [answer] });
+    const t = await withKeys(g, ['t-c1', 't-c2', 't-c3']);
+    await ask(t);
+    expect(g.assistantCalls().map((c) => [c.key, c.model])).toEqual([
+      ['t-c1', 'gemini-3.5-flash-lite'], ['t-c2', 'gemini-3.5-flash-lite'], ['t-c3', 'gemini-3.5-flash-lite'],
+      ['t-c1', 'gemini-3.1-flash-lite'],
+    ]);
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
+  });
+
+  it('duplicate key values are de-duplicated; one distinct key = no key retries', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-d1'], assistant: [answer] });
+    const t = await withKeys(g, ['t-d1', 't-d1', 't-d1']);
+    await ask(t);
+    expect(keysOf(g)).toEqual(['t-d1', 't-d1']); // primary model, then the fallback model: never the same key twice for one model
+    expect(t.apps().monshi!.cfg.geminiKeys).toEqual(['t-d1']);
+    const t2 = await withKeys(fakeGemini(), ['x1', undefined, 'x3']);
+    expect(t2.apps().monshi!.cfg.geminiKeys).toEqual(['x1', 'x3']);
+  });
+
+  it('retries stop when the budget is below the reserve; key values never appear in logs', async () => {
+    const logs: string[] = [];
+    const w = vi.spyOn(console, 'warn').mockImplementation((...a) => { logs.push(a.join(' ')); });
+    try {
+      const g = fakeGemini({ rateLimitedKeys: ['t-e1'], assistant: [answer] });
+      const t = await withKeys(g, ['t-e1', 't-e2', 't-e3']);
+      await ask(t);
+      expect(keysOf(g)[0]).toBe('t-e1');
+      expect(logs.join('\n')).toMatch(/429 on key 1, retrying with key 2/);
+      expect(logs.join('\n')).not.toMatch(/t-e[123]/);
+    } finally {
+      w.mockRestore();
+    }
+  });
+});

@@ -162,34 +162,33 @@ async function postOnce(app: MonshiApp, key: string, path: string, body: unknown
   return res.json();
 }
 
+/** a 429 retry with the next key needs at least this many calls left in the budget */
+const KEY_RETRY_RESERVE = 2;
+
 /**
- * One Gemini call. With the optional second key: a key that got a 429 in the last minute is skipped, and a 429 is
- * retried ONCE with the other key (same model) unless that one is cooling too (then it stays one call). Whichever key
- * gets a 429 is remembered for a minute. Without GEMINI_API_KEY_2 nothing changes.
+ * One Gemini call. With up to three keys (GEMINI_API_KEY, _2, _3; duplicates dropped): a request starts with the first
+ * key that is not cooling and, on HTTP 429, goes on to the next non-cooling key — every key at most once. Each key that
+ * gets a 429 cools for a minute. If all keys are cooling it is ONE call, with the key whose cooldown ends soonest.
+ * With one key nothing changes. Keys are only ever named «key N» in logs.
  */
 export async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
-  const k1 = app.cfg.geminiKey!;
-  const k2 = app.cfg.geminiKey2;
-  if (!k2 || k2 === k1) return postOnce(app, k1, path, body, timeoutMs);
+  const keys = app.cfg.geminiKeys;
+  if (keys.length <= 1) return postOnce(app, keys[0] ?? app.cfg.geminiKey!, path, body, timeoutMs);
   const now = app.apps.now().getTime();
-  const cooling = (k: string) => (rateLimitedUntil.get(k) ?? 0) > now;
-  const first = cooling(k1) && !cooling(k2) ? k2 : k1;
-  const second = first === k1 ? k2 : k1;
-  const tryKey = async (key: string): Promise<any> => {
+  const until = (k: string) => rateLimitedUntil.get(k) ?? 0;
+  const ready = keys.filter((k) => until(k) <= now);
+  const order = ready.length ? ready : [keys.reduce((best, k) => (until(k) < until(best) ? k : best))];
+  for (const [i, key] of order.entries()) {
     try {
       return await postOnce(app, key, path, body, timeoutMs);
     } catch (err: any) {
-      if (err?.status === 429) rateLimitedUntil.set(key, now + KEY_COOLDOWN_MS);
-      throw err;
+      if (err?.status !== 429) throw err;
+      rateLimitedUntil.set(key, now + KEY_COOLDOWN_MS);
+      if (i === order.length - 1 || app.apps.budget.remaining() < KEY_RETRY_RESERVE) throw err;
+      console.warn(`⚠️ [Gemini] HTTP 429 on key ${keys.indexOf(key) + 1}, retrying with key ${keys.indexOf(order[i + 1]) + 1}`);
     }
-  };
-  try {
-    return await tryKey(first);
-  } catch (err: any) {
-    if (err?.status !== 429 || cooling(second) || app.apps.budget.remaining() < 2) throw err;
-    console.warn('⚠️ [Gemini] HTTP 429 on key ' + (first === k1 ? '1' : '2') + ', retrying with key ' + (first === k1 ? '2' : '1'));
-    return tryKey(second);
   }
+  throw new Error('unreachable');
 }
 
 /** Embeds every enabled FAQ that has no embedding yet (new / edited / migrated), in one batch call. */

@@ -74,6 +74,8 @@ npx wrangler secret put STORE_BOT_TOKEN
 npx wrangler secret put MONSHI_BOT_TOKEN
 npx wrangler secret put WEBHOOK_SECRET
 npx wrangler secret put GEMINI_API_KEY      # اختیاری؛ بدون آن فقط تطبیق کلیدواژه‌ای کار می‌کند
+npx wrangler secret put GEMINI_API_KEY_2    # اختیاری؛ کلید دوم/سوم: با خطای 429 (سقف نرخ) کلید بعدی امتحان می‌شود (هر کلید ۶۰ ثانیه استراحت)
+npx wrangler secret put GEMINI_API_KEY_3
 npx wrangler secret put EITAA_APP_TOKEN     # اختیاری؛ برنامک ایتا (بخش «📱 برنامک ایتا»)
 ```
 توکن‌ها و کلیدها را **هرگز** داخل گیت نگذارید.
