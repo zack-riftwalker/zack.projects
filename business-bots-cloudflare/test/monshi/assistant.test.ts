@@ -340,3 +340,49 @@ describe('assistant: cost caps', () => {
     expect(t.tg.texts(OWNER.id).filter((x) => x.includes('سقف روزانه'))).toHaveLength(0);
   });
 });
+
+describe('assistant: POST /monshi/ask_test', () => {
+  const post = (t: Awaited<ReturnType<typeof setup>>, body: unknown, headers: Record<string, string> = {}) =>
+    t.worker.fetch(new Request('https://example.test/monshi/ask_test', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...headers } }), t.env, {} as any);
+
+  it('404 when ASK_TEST_TOKEN is unset or empty; 401 on a wrong or missing token', async () => {
+    const g = fakeGemini({ assistant: [final({ action: 'handoff', text: '', used_product_ids: [], topic: 'other' })] });
+    const t = await setup(g);
+    expect((await post(t, { q: 'سلام' }, { 'x-ask-test-token': 'abc' })).status).toBe(404);
+    (t.env as any).ASK_TEST_TOKEN = '';
+    expect((await post(t, { q: 'سلام' }, { 'x-ask-test-token': '' })).status).toBe(404);
+    (t.env as any).ASK_TEST_TOKEN = 'secret-1';
+    expect((await post(t, { q: 'سلام' }, { 'x-ask-test-token': 'secret-2' })).status).toBe(401);
+    expect((await post(t, { q: 'سلام' })).status).toBe(401);
+    expect(g.assistantCalls()).toHaveLength(0);
+  });
+
+  it('200 with {action,text,topic,why,verdict,tools}; sends nothing, writes no counters', async () => {
+    const g = fakeGemini({ assistant: [call('search_products', { query: 'GPT' }), final({ action: 'answer', text: `قیمت ${fa(2490000)} تومان`, used_product_ids: [1], topic: 'price_stock' })] });
+    const t = await setup(g);
+    (t.env as any).ASK_TEST_TOKEN = 'secret-1';
+    t.tg.reset();
+    const before = q(t.monshiDb, 'SELECT key, value FROM app_state ORDER BY key');
+    const res = await post(t, { q: 'GPT Plus چنده؟', chat_id: 555 }, { 'x-ask-test-token': 'secret-1' });
+    expect(res.status).toBe(200);
+    const out: any = await res.json();
+    expect(out).toMatchObject({ action: 'answer', text: `قیمت ${fa(2490000)} تومان`, topic: 'price_stock', why: '', verdict: { ok: true, reasons: [] } });
+    expect(out.tools[0]).toMatchObject({ name: 'search_products', args: { query: 'GPT' } });
+    expect(JSON.stringify(out.tools[0].result)).toContain('2490000');
+    expect(t.tg.calls).toHaveLength(0); // nothing sent to Telegram
+    expect(q(t.monshiDb, 'SELECT key, value FROM app_state ORDER BY key')).toEqual(before); // no cap counters
+  });
+
+  it('rejects a bad body (400): missing/too long q, invalid JSON; tool results are truncated', async () => {
+    const g = fakeGemini({ assistant: [call('search_faq', { query: 'x' }), final({ action: 'handoff', text: '', used_product_ids: [], topic: 'faq' })] });
+    const t = await setup(g);
+    (t.env as any).ASK_TEST_TOKEN = 'secret-1';
+    const h = { 'x-ask-test-token': 'secret-1' };
+    expect((await post(t, {}, h)).status).toBe(400);
+    expect((await post(t, { q: 'ا'.repeat(501) }, h)).status).toBe(400);
+    addFaq(t, { question: 'x', answer: 'ی'.repeat(3000), keywords: 'x' });
+    const out: any = await (await post(t, { q: 'x' }, h)).json();
+    expect(out.action).toBe('handoff');
+    expect(typeof out.tools[0].result === 'string' ? out.tools[0].result.length : 0).toBeLessThanOrEqual(1501);
+  });
+});

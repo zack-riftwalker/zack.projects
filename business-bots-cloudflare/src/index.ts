@@ -5,6 +5,7 @@ import type { Env } from './env';
 import { getBotInfo } from './lib/botinfo';
 import { handleSetup } from './setup';
 import { handleMiniApp, isMiniAppPath } from './miniapp';
+import { handleAskTest } from './monshi/askTest';
 import { createMonshiBot } from './monshi/bot';
 import { createStoreBot } from './store/bot';
 
@@ -63,6 +64,7 @@ export function makeWorker(deps: Deps = {}): Worker {
       const url = new URL(req.url);
       if (req.method === 'POST' && url.pathname === '/tg/store') return webhook('store', req, env, ctx, deps);
       if (req.method === 'POST' && url.pathname === '/tg/monshi') return webhook('monshi', req, env, ctx, deps);
+      if (url.pathname === '/monshi/ask_test') return handleAskTest(req, env, deps);
       if (req.method === 'GET' && url.pathname === '/setup') return handleSetup(req, env, deps);
       if (url.pathname === '/health') return new Response('ok');
       if (isMiniAppPath(url.pathname)) return handleMiniApp(req, env, ctx, deps);

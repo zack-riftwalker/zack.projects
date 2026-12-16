@@ -8,6 +8,8 @@ export interface Env {
   MONSHI_NOTIFY_USER_IDS?: string;
   GEMINI_API_KEY?: string;
   WEBHOOK_SECRET?: string;
+  /** optional secret: enables POST /monshi/ask_test (owner-only assistant test endpoint); unset → the route is 404 */
+  ASK_TEST_TOKEN?: string;
   /** polls Eitaa every few seconds (EITAA_FAST_POLL); absent → the every-minute cron polls */
   EITAA_POLLER?: DurableObjectNamespace;
   /** Eitaa mini app (MINIAPP_PLAN.md): the app token eitaayar gives the registered app; absent → in-app ordering is off */

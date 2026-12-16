@@ -783,3 +783,10 @@ Add a section «فیچرهای جدید» to `README.md`:
 - Don't change `PREPARING_TEXT` / `COMPLETION_TEXT` or any monshi customer-facing auto-reply text.
 - An order cancelled in monshi stays `confirmed` in the store (see `onOrderCancelledInMonshi`). The report's «🔄 تأییدشده، منتظر تحویل» and the customer card's «در حال آماده‌سازی» still count it. That's accepted. Mention it in the README (such orders are followed up by hand).
 - New admin callbacks on standalone messages must be added to the Stage `bypass` regex (§5.1). Otherwise an admin who is mid-wizard can't press them.
+
+## 16. Later: when the owner's website is live
+Based on Shopify's open-source *shop-chat-agent* (Storefront MCP pattern); do **not** build it before the website exists.
+- The same grounded assistant (`src/monshi/services/assistant.ts`: store info + read-only tools + code validator) gets a site chat widget as a third channel next to Telegram business and Eitaa.
+- New tools there: build a cart, give a checkout/buy link or button (built by code from the store's own URL scheme, never by the model), track an order, start a return. Returns/refunds stay owner-approved (they are sensitive topics today).
+- Links stay forbidden in model text; the widget renders buttons from tool results instead. Reuse the validator, the per-chat/daily caps and the prompt-injection guard unchanged.
+- Test it first with `POST /monshi/ask_test` (secret `ASK_TEST_TOKEN`, off by default) and `/ask_test` before enabling it for customers.
