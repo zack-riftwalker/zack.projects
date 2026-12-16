@@ -255,7 +255,7 @@ describe('faq-learn: the job', () => {
     expect(transcript).not.toContain('پیام خودکار ربات'); // the bot's own rows are skipped
     expect(g.calls[0].body.systemInstruction.parts[0].text).toContain('برای قیمت روز کلمه «قیمت» را بفرستید');
     expect(g.calls[0].body.generationConfig.responseMimeType).toBe('application/json');
-    expect(g.calls[0].model).toBe('gemini-3.5-flash');
+    expect(g.calls[0].model).toBe('gemini-3.5-flash-lite');
 
     await t.cron(); // no more rows → merge
     expect(g.calls).toHaveLength(2);
@@ -310,7 +310,7 @@ describe('faq-learn: the job', () => {
     expect(job(t)).toMatchObject({ status: 'running', failures: 1 });
     await t.cron();
     await t.cron();
-    expect(g.calls.map((c) => c.model)).toEqual(['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite']);
+    expect(g.calls.map((c) => c.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite']);
     expect(job(t).status).toBe('failed');
     expect(lastOwnerText(t)).toContain('تحلیل FAQ متوقف شد');
     expect(candidates(t)).toEqual([]);

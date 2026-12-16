@@ -51,7 +51,7 @@ describe('gemini: pipeline', () => {
     expect(one(t.monshiDb, 'SELECT embedding FROM faqs').embedding).toBeTruthy();
     expect(getSetting(t, 'embedding_version')).toBe('3-768');
     const gen = g.generateCalls()[0];
-    expect(gen.model).toBe('gemini-3.5-flash');
+    expect(gen.model).toBe('gemini-3.5-flash-lite');
     expect(gen.body.generationConfig).toMatchObject({ responseMimeType: 'application/json', temperature: 0.1 });
     expect(gen.body.contents[0].parts[0].text).toContain('سوال جدید مشتری: ضمانت هم داره؟');
     expect(gen.body.contents[0].parts[0].text).toContain('#1: گارانتی دارید؟');
@@ -109,17 +109,17 @@ describe('gemini: pipeline', () => {
   });
 
   it('primary-model failure → fallback model + circuit breaker for the following requests', async () => {
-    const g = fakeGemini({ failModels: ['gemini-3.5-flash'], decisions: [{ action: 'FAQ_ANSWER', faq_id: 1, confidence: 0.95 }, { action: 'FAQ_ANSWER', faq_id: 1, confidence: 0.95 }] });
+    const g = fakeGemini({ failModels: ['gemini-3.5-flash-lite'], decisions: [{ action: 'FAQ_ANSWER', faq_id: 1, confidence: 0.95 }, { action: 'FAQ_ANSWER', faq_id: 1, confidence: 0.95 }] });
     const t = await setup(g);
     addFaq(t, { question: 'گارانتی دارید؟', answer: 'بله', keywords: '' });
     await t.send('monshi', businessMessageUpdate(CUST, 'ضمانت چی؟'));
-    expect(g.generateCalls().map((c) => c.model)).toEqual(['gemini-3.5-flash', 'gemini-3.1-flash-lite']);
+    expect(g.generateCalls().map((c) => c.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
     expect(businessReplies(t, CUST.id)).toEqual(['بله']);
     expect(Number(one(t.monshiDb, "SELECT value FROM app_state WHERE key='gemini_primary_down_until'").value)).toBeGreaterThan(Date.now());
 
     q(t.monshiDb, 'DELETE FROM reply_log');
     await t.send('monshi', businessMessageUpdate(CUST, 'ضمانت چی؟؟'));
-    expect(g.generateCalls().map((c) => c.model)).toEqual(['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite']);
+    expect(g.generateCalls().map((c) => c.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite']);
   });
 
   it('short messages borrow the previous customer message for retrieval; history is sent as context', async () => {

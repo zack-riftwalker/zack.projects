@@ -644,7 +644,7 @@ Budget target per business message: ≤ 25 (about 12 D1 + up to 4 Gemini + up to
 - **`digest.ts`:** `build_digest` is ported verbatim (`LOOKBACK_DAYS = 7`, uses `_unanswered_view(5)`).
 
 ### 10.6 `services/gemini.ts`: REST port
-- Constants as in legacy: `EMBEDDING_MODEL='gemini-embedding-001'`, `GENERATION_MODEL='gemini-3.5-flash'`, `FALLBACK_GENERATION_MODEL='gemini-3.1-flash-lite'`, `PRIMARY_RETRY_SECONDS=600`, `TOP_K_CANDIDATES=5`, `HISTORY_LOOKBACK=6`, `SHORT_TEXT_CHARS=15`. `SYSTEM_PROMPT` is verbatim.
+- Constants as in legacy: `EMBEDDING_MODEL='gemini-embedding-001'`, `GENERATION_MODEL='gemini-3.5-flash-lite'`, `FALLBACK_GENERATION_MODEL='gemini-3.1-flash-lite'`, `PRIMARY_RETRY_SECONDS=600`, `TOP_K_CANDIDATES=5`, `HISTORY_LOOKBACK=6`, `SHORT_TEXT_CHARS=15`. `SYSTEM_PROMPT` is verbatim.
 - **Timeout:** 8000 ms per call (legacy 15 s; lowered to fit the webhook window). Use `AbortSignal.timeout(8000)`.
 - **New:** `EMBEDDING_DIM = 768`, `EMBEDDING_SCHEMA_VERSION = '3-768'`.
 - Base URL `https://generativelanguage.googleapis.com/v1beta`, header `x-goog-api-key: <GEMINI_API_KEY>`, `content-type: application/json`.

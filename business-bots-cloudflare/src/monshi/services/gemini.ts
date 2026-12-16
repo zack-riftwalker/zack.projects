@@ -10,7 +10,7 @@ import type { MonshiApp } from '../../apps';
 import type { FaqRow, MessageRow } from '../db';
 
 export const EMBEDDING_MODEL = 'gemini-embedding-001';
-export const GENERATION_MODEL = 'gemini-3.5-flash';
+export const GENERATION_MODEL = 'gemini-3.5-flash-lite';
 // Used when the primary model hits a limit or is unavailable
 export const FALLBACK_GENERATION_MODEL = 'gemini-3.1-flash-lite';
 // After a primary failure, use the fallback directly for this long
