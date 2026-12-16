@@ -7,6 +7,8 @@ export interface Env {
   MONSHI_ADMIN_USER_ID?: string;
   MONSHI_NOTIFY_USER_IDS?: string;
   GEMINI_API_KEY?: string;
+  /** optional second Gemini key, tried once when the first gets HTTP 429 */
+  GEMINI_API_KEY_2?: string;
   WEBHOOK_SECRET?: string;
   /** optional secret: enables POST /monshi/ask_test (owner-only assistant test endpoint); unset → the route is 404 */
   ASK_TEST_TOKEN?: string;

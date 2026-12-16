@@ -463,3 +463,56 @@ describe('assistant: POST /monshi/ask_test', () => {
     expect(typeof out.tools[0].result === 'string' ? out.tools[0].result.length : 0).toBeLessThanOrEqual(1501);
   });
 });
+
+describe('gemini: optional second API key', () => {
+  const answer = final({ action: 'answer', text: 'سلام', used_product_ids: [], topic: 'greeting' });
+  const withKeys = async (g: ReturnType<typeof fakeGemini>, k1: string, k2?: string) => {
+    const t = await setup(g);
+    (t.env as any).GEMINI_API_KEY = k1;
+    if (k2) (t.env as any).GEMINI_API_KEY_2 = k2;
+    setSetting(t, 'assistant_enabled', '1');
+    return t;
+  };
+
+  it('no key 2 → unchanged: a 429 on key 1 goes to the fallback model, never to another key', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['k-solo'], assistant: [answer] });
+    const t = await withKeys(g, 'k-solo');
+    await ask(t);
+    expect(g.assistantCalls().map((c) => c.key)).toEqual(['k-solo', 'k-solo']); // primary, then the fallback model — same key
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
+  });
+
+  it('429 on key 1 → the same request goes out once with key 2 (same model) and succeeds', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['k-a1'], assistant: [answer] });
+    const t = await withKeys(g, 'k-a1', 'k-a2');
+    await ask(t);
+    expect(g.assistantCalls().map((c) => [c.key, c.model])).toEqual([['k-a1', 'gemini-3.5-flash-lite'], ['k-a2', 'gemini-3.5-flash-lite']]);
+    expect(rawBusinessReplies(t, CUST.id)).toHaveLength(1);
+  });
+
+  it('the limited key is skipped for about a minute: the next call starts with the other key', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['k-b1'], assistant: [answer, answer] });
+    const t = await withKeys(g, 'k-b1', 'k-b2');
+    await ask(t, 'سؤال یک');
+    await ask(t, 'سؤال دو');
+    expect(g.assistantCalls().map((c) => c.key)).toEqual(['k-b1', 'k-b2', 'k-b2']);
+  });
+
+  it('both keys limited → falls to the fallback model (order: other key, then fallback model); key values are never logged', async () => {
+    const logs: string[] = [];
+    const w = vi.spyOn(console, 'warn').mockImplementation((...a) => { logs.push(a.join(' ')); });
+    try {
+      const g = fakeGemini({ rateLimitedKeys: ['k-c1', 'k-c2'], assistant: [answer] });
+      const t = await withKeys(g, 'k-c1', 'k-c2');
+      await ask(t);
+      expect(g.assistantCalls().map((c) => [c.key, c.model])).toEqual([
+        ['k-c1', 'gemini-3.5-flash-lite'], ['k-c2', 'gemini-3.5-flash-lite'], // other key first…
+        ['k-c2', 'gemini-3.1-flash-lite'], ['k-c1', 'gemini-3.1-flash-lite'], // …both limited → the fallback model (it also tries each key once)
+      ]);
+      expect(logs.length).toBeGreaterThan(0);
+      expect(logs.join('\n')).not.toMatch(/k-c[12]/);
+    } finally {
+      w.mockRestore();
+    }
+  });
+});

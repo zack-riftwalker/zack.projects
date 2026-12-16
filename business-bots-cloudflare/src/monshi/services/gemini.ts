@@ -142,16 +142,41 @@ export async function activeGenerationModel(app: MonshiApp): Promise<string> {
   return app.apps.now().getTime() < until ? FALLBACK_GENERATION_MODEL : GENERATION_MODEL;
 }
 
-export async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+/** Keys that got HTTP 429 → until when (ms). In memory per isolate; the key itself is never logged. */
+const rateLimitedUntil = new Map<string, number>();
+export const KEY_COOLDOWN_MS = 60_000;
+
+async function postOnce(app: MonshiApp, key: string, path: string, body: unknown, timeoutMs: number): Promise<any> {
   app.apps.budget.take();
   const res = await app.apps.fetch(BASE_URL + path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': app.cfg.geminiKey! },
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw Object.assign(new Error('Gemini HTTP ' + res.status), { status: res.status });
   return res.json();
+}
+
+/**
+ * One Gemini call. With the optional second key: a key that got a 429 in the last minute is skipped, and a 429 is
+ * retried ONCE with the other key (same model). Without GEMINI_API_KEY_2 nothing changes.
+ */
+export async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+  const k1 = app.cfg.geminiKey!;
+  const k2 = app.cfg.geminiKey2;
+  if (!k2 || k2 === k1) return postOnce(app, k1, path, body, timeoutMs);
+  const now = app.apps.now().getTime();
+  const cooling = (k: string) => (rateLimitedUntil.get(k) ?? 0) > now;
+  const [first, second] = cooling(k1) && !cooling(k2) ? [k2, k1] : [k1, k2];
+  try {
+    return await postOnce(app, first, path, body, timeoutMs);
+  } catch (err: any) {
+    if (err?.status !== 429 || app.apps.budget.remaining() < 2) throw err;
+    rateLimitedUntil.set(first, now + KEY_COOLDOWN_MS);
+    console.warn('⚠️ [Gemini] HTTP 429 on key ' + (first === k1 ? '1' : '2') + ', retrying with key ' + (first === k1 ? '2' : '1'));
+    return postOnce(app, second, path, body, timeoutMs);
+  }
 }
 
 /** Embeds every enabled FAQ that has no embedding yet (new / edited / migrated), in one batch call. */

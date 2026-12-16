@@ -58,8 +58,10 @@ export function fakeGemini(opts: {
   assistant?: Array<any[] | Error>;
   /** HTTP status of a failing model (failModels), default 503 */
   failStatus?: number;
+  /** API keys that always get HTTP 429 */
+  rateLimitedKeys?: string[];
 } = {}) {
-  const calls: { url: string; model?: string; body: any }[] = [];
+  const calls: { url: string; model?: string; body: any; key?: string }[] = [];
   const decisions = [...(opts.decisions ?? [])];
   const relevance = [...(opts.relevance ?? [])];
   const assistant = [...(opts.assistant ?? [])];
@@ -67,8 +69,10 @@ export function fakeGemini(opts: {
     const url = String(input);
     const body = init?.body ? JSON.parse(init.body) : undefined;
     const model = url.match(/models\/([^:]+):/)?.[1];
-    calls.push({ url, model, body });
+    const key = (init?.headers as Record<string, string> | undefined)?.['x-goog-api-key'];
+    calls.push({ url, model, body, key });
     const json = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } });
+    if (key && opts.rateLimitedKeys?.includes(key)) return json({ error: 'quota' }, 429);
     if (url.includes(':batchEmbedContents')) {
       if (opts.failEmbeddings) return json({ error: 'boom' }, 500);
       return json({ embeddings: body.requests.map(() => ({ values: [1, 0, 0] })) });
