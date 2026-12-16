@@ -1,3 +1,4 @@
+import { AUTO_REPLY_FOOTER } from '../../src/monshi/autoLabel';
 import { describe, expect, it } from 'vitest';
 import { budgets, makeTestEnv, OWNER, type TestEnv } from '../helpers/env';
 import { callbackUpdate, textUpdate } from '../helpers/updates';
@@ -165,8 +166,8 @@ describe('Eitaa auto-reply: matching', () => {
     ack(e, 50, 51);
     await run(t, 3);
     const out = sends(e);
-    expect(out[0].message).toBe('✅ درخواست خرید «جمینای» ثبت شد؛ به‌زودی پیام می‌دهم.');
-    expect(out[1].message).toBe('⛔️ «کلود» فعلاً ناموجود است؛ به‌زودی پیام می‌دهم.');
+    expect(out[0].message).toBe('✅ درخواست خرید «جمینای» ثبت شد؛ به‌زودی پیام می‌دهم.' + AUTO_REPLY_FOOTER);
+    expect(out[1].message).toBe('⛔️ «کلود» فعلاً ناموجود است؛ به‌زودی پیام می‌دهم.' + AUTO_REPLY_FOOTER);
     expect(notifs(t)[0]).toContain('🛒 خرید از ایتا: جمینای');
     expect(notifs(t)[1]).toContain('🛒 خرید از ایتا: کلود');
   });
@@ -197,7 +198,7 @@ describe('Eitaa auto-reply: matching', () => {
     await run(t, 3);
     const [p, b] = sends(e);
     expect(p.message).toContain('📦 GPT Plus');
-    expect(p.message.endsWith('خرید 2')).toBe(true);
+    expect(p.message.endsWith('خرید 2' + AUTO_REPLY_FOOTER)).toBe(true);
     expect(b.message).toContain('✅ درخواست خرید «GPT Plus» ثبت شد.');
   });
 

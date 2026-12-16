@@ -294,3 +294,33 @@ export async function generateJsonText(
   const parts = data?.candidates?.[0]?.content?.parts ?? [];
   return parts.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('');
 }
+
+// ── relevance check before a keyword-matched FAQ is sent ─────────────────────
+export const RELEVANCE_SYSTEM = 'تو فقط بررسی می‌کنی یک پاسخ آماده واقعاً جواب پیام مشتری هست یا نه. اگر پیام درباره چیز دیگری است یا فقط کلمه‌ها مشترک‌اند، false. فقط JSON: {"relevant":true|false}';
+const RELEVANCE_SCHEMA = { type: 'object', properties: { relevant: { type: 'boolean' } }, required: ['relevant'] };
+/** call budget that must remain for the rest of the pipeline (send, DB writes) after the check */
+const RELEVANCE_BUDGET_RESERVE = 6;
+
+/**
+ * Does this FAQ really answer the customer's message? One Gemini call (active model, no retry). Anything but a clear
+ * `true` — error, timeout, bad JSON, no budget — counts as «no»: the safe default is silence, not a wrong answer.
+ * Gemini switched off (no key / setting) → true: the owner chose pure keyword matching. Logs every decision.
+ */
+export async function faqAnswersMessage(app: MonshiApp, text: string, faq: FaqRow): Promise<boolean> {
+  if (!(await isEnabled(app))) return true;
+  let relevant = false;
+  let why = '';
+  try {
+    if (app.apps.budget.remaining() < RELEVANCE_BUDGET_RESERVE) throw new Error('call budget');
+    const data = await post(app, `/models/${await activeGenerationModel(app)}:generateContent`, {
+      systemInstruction: { parts: [{ text: RELEVANCE_SYSTEM }] },
+      contents: [{ role: 'user', parts: [{ text: `پیام مشتری: ${text.slice(0, 300)}\nسوال FAQ: ${faq.question.slice(0, 200)}\nپاسخ FAQ: ${faq.answer.slice(0, 300)}` }] }],
+      generationConfig: { responseMimeType: 'application/json', temperature: 0, responseJsonSchema: RELEVANCE_SCHEMA },
+    });
+    relevant = JSON.parse(data.candidates[0].content.parts[0].text)?.relevant === true;
+  } catch (err: any) {
+    why = ' (check failed: ' + (err?.message ?? err) + ')';
+  }
+  console.log(`🔎 [Monshi] FAQ relevance: faq ${faq.id} relevant=${relevant ? 'yes' : 'no'}${why}`);
+  return relevant;
+}

@@ -11,6 +11,7 @@ import {
   buildMenu, buildPayment, buildPrices, buildProductReply, DEFAULT_GREETING, loadEitaaProducts, matchMessage, menuNumberOf, type Built, type EitaaProduct,
 } from './menu';
 import { sendEitaaText } from './poll';
+import { withAutoFooter } from '../autoLabel';
 
 export const MAX_AUTO_REPLIES_PER_HOUR = 10;
 const HOUR_MS = 3600 * 1000;
@@ -69,6 +70,7 @@ async function keywordReply(app: MonshiApp, state: AutoState, text: string): Pro
  * Then sends it and sets the real id. Throws when the send fails (the stored row is removed first).
  */
 async function sendStored(app: MonshiApp, chatId: number, built: Built): Promise<void> {
+  built = withAutoFooter(built.text, built.entities); // stored and sent with the «🤖 پاسخ خودکار ربات» label
   const rowId = await app.db.saveMessage(chatId, -Date.now() - Math.floor(Math.random() * 1000), 'out', 'text', built.text, EITAA_BCID).catch((err: any) => {
     console.warn('Could not store the Eitaa auto-reply', err?.message ?? err);
     return 0;

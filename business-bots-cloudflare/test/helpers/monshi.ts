@@ -1,4 +1,5 @@
 import type { TestEnv } from './env';
+import { AUTO_REPLY_FOOTER } from '../../src/monshi/autoLabel';
 import { businessConnectionUpdate } from './updates';
 import { OWNER } from './env';
 import { q } from './seed';
@@ -34,10 +35,14 @@ export function addFaq(t: TestEnv, f: { question: string; answer: string; keywor
 }
 
 /** Messages sent on behalf of the owner to a customer chat (business_connection_id set). */
-export function businessReplies(t: TestEnv, chatId: number): string[] {
+export function rawBusinessReplies(t: TestEnv, chatId: number): string[] {
   return t.tg.calls
     .filter((c) => c.method === 'sendMessage' && c.payload.chat_id === chatId && c.payload.business_connection_id)
     .map((c) => c.payload.text as string);
+}
+/** The same, without the «🤖 پاسخ خودکار ربات» label every automatic reply ends with (see rawBusinessReplies). */
+export function businessReplies(t: TestEnv, chatId: number): string[] {
+  return rawBusinessReplies(t, chatId).map((x) => (x.endsWith(AUTO_REPLY_FOOTER) ? x.slice(0, -AUTO_REPLY_FOOTER.length) : x));
 }
 
 export const answeredBy = (t: TestEnv, chatId: number): string[] =>
@@ -47,9 +52,12 @@ export function fakeGemini(opts: {
   decisions?: Array<any | Error>; // consumed in order for generateContent
   failEmbeddings?: boolean;
   failModels?: string[];
+  /** answers of the «does this FAQ answer the message» check, consumed in order (default: all true); an Error = the call fails */
+  relevance?: Array<boolean | Error>;
 } = {}) {
   const calls: { url: string; model?: string; body: any }[] = [];
   const decisions = [...(opts.decisions ?? [])];
+  const relevance = [...(opts.relevance ?? [])];
   const fetchImpl = (async (input: any, init?: any) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(init.body) : undefined;
@@ -64,6 +72,11 @@ export function fakeGemini(opts: {
       if (opts.failEmbeddings) return json({ error: 'boom' }, 500);
       return json({ embedding: { values: [1, 0, 0] } });
     }
+    if (url.includes(':generateContent') && body?.generationConfig?.responseJsonSchema?.properties?.relevant) {
+      const r = relevance.length ? relevance.shift()! : true;
+      if (r instanceof Error) return json({ error: r.message }, 500);
+      return json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ relevant: r }) }] } }] });
+    }
     if (url.includes(':generateContent')) {
       if (opts.failModels?.includes(model!)) return json({ error: 'overloaded' }, 503);
       const d = decisions.shift();
@@ -72,5 +85,5 @@ export function fakeGemini(opts: {
     }
     return json({}, 404);
   }) as typeof fetch;
-  return { fetch: fetchImpl, calls, generateCalls: () => calls.filter((c) => c.url.includes(':generateContent')), embedCalls: () => calls.filter((c) => c.url.includes('mbedContent')) };
+  return { fetch: fetchImpl, calls, generateCalls: () => calls.filter((c) => c.url.includes(':generateContent') && !c.body?.generationConfig?.responseJsonSchema?.properties?.relevant), relevanceCalls: () => calls.filter((c) => c.body?.generationConfig?.responseJsonSchema?.properties?.relevant), embedCalls: () => calls.filter((c) => c.url.includes('mbedContent')) };
 }

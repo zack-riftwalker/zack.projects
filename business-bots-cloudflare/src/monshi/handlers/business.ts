@@ -14,6 +14,7 @@ import { customerCardLines } from '../views';
 import type { MonshiCtx } from '../types';
 import { notifyAll } from './common';
 import { isEitaaChat } from '../eitaa/client';
+import { autoReplyText } from '../autoLabel';
 
 const replaceSalesBot = async (app: MonshiApp, text: string | null) =>
   (text || '').replaceAll('{sales_bot}', (await app.ctx.getSetting('sales_bot')) || '');
@@ -53,7 +54,9 @@ export async function onBusinessConnection(ctx: MonshiCtx): Promise<void> {
  * Sends an automatic reply on behalf of the owner and stores it as an 'out' message, so the conversation history
  * Gemini sees includes what the bot already answered. A failed store never fails the reply.
  */
-async function sendReply(app: MonshiApp, chatId: number, text: string, bcid: string): Promise<void> {
+async function sendReply(app: MonshiApp, chatId: number, original: string, bcid: string): Promise<void> {
+  // every caller is an automatic reply: it says so, and what is stored is what the customer saw
+  const text = autoReplyText(original);
   const sent = await app.api.sendMessage(chatId, text, { business_connection_id: bcid });
   try {
     await app.db.saveMessage(chatId, sent.message_id, 'out', 'text', text, bcid);
@@ -268,7 +271,7 @@ async function autoRespond(
       // keywords can't read intent.
       const midBand = geminiResult.decision.action === 'FAQ_ANSWER';
       const keywordMatch = midBand ? faq.findBestMatch(text, await app.ctx.getEnabledFaqs()) : null;
-      if (keywordMatch && keywordMatch.faq.id === geminiResult.faq?.id) {
+      if (keywordMatch && keywordMatch.faq.id === geminiResult.faq?.id && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq))) {
         matchedFaq = keywordMatch.faq;
       } else {
         // mid-band price question without an FAQ → point to the sales bot instead of notifying the owner
@@ -290,7 +293,8 @@ async function autoRespond(
 
   if (matchedFaq === null) {
     const keywordMatch = faq.findBestMatch(text, await app.ctx.getEnabledFaqs());
-    if (keywordMatch) matchedFaq = keywordMatch.faq;
+    // a keyword hit alone proves little: Gemini confirms the FAQ really answers this message, else it's «no match»
+    if (keywordMatch && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq))) matchedFaq = keywordMatch.faq;
   }
 
   // keyword fallback when Gemini was off/failed or did not detect order_status
