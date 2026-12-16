@@ -8,6 +8,7 @@ import type { Env } from '../env';
 import { runAssistant } from './services/assistant';
 
 export const MAX_Q = 500;
+export const MIN_TOKEN_CHARS = 24;
 const MAX_RESULT_CHARS = 1500;
 
 /** Constant-time string comparison (both sides hashed to a fixed length first). */
@@ -27,9 +28,10 @@ const clip = (result: unknown): unknown => {
 };
 
 export async function handleAskTest(req: Request, env: Env, deps: Deps): Promise<Response> {
-  if (!env.ASK_TEST_TOKEN) return new Response('not found', { status: 404 });
-  if (req.method !== 'POST') return new Response('method not allowed', { status: 405 });
+  // a short token is no token: the route stays off (404) until a long random secret is set
+  if (!env.ASK_TEST_TOKEN || env.ASK_TEST_TOKEN.length < MIN_TOKEN_CHARS) return new Response('not found', { status: 404 });
   if (!(await safeEqual(req.headers.get('x-ask-test-token') ?? '', env.ASK_TEST_TOKEN))) return new Response('unauthorized', { status: 401 });
+  if (req.method !== 'POST') return new Response('method not allowed', { status: 405 });
   let body: any;
   try {
     body = await req.json();
@@ -42,6 +44,7 @@ export async function handleAskTest(req: Request, env: Env, deps: Deps): Promise
   const monshi = createApps(env, deps).monshi;
   if (!monshi) return json({ error: 'monshi is not configured' }, 503);
   if (!monshi.cfg.geminiKey) return json({ error: 'GEMINI_API_KEY is not set' }, 503);
+  console.log('🧪 [Assistant] ask_test over HTTP, chat_id=' + chatId);
   const r = await runAssistant(monshi, q, chatId); // count: false → no cap counters, no writes
   return json({
     action: r.action, text: r.text, topic: r.topic, why: r.why, verdict: r.verdict,

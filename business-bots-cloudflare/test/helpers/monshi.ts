@@ -60,6 +60,10 @@ export function fakeGemini(opts: {
   failStatus?: number;
   /** API keys that always get HTTP 429 */
   rateLimitedKeys?: string[];
+  /** models whose calls time out (a TimeoutError) */
+  timeoutModels?: string[];
+  /** runs on every assistant call (1-based) before it answers: lets a test drain the call budget mid-run */
+  onAssistantCall?: (n: number) => void;
 } = {}) {
   const calls: { url: string; model?: string; body: any; key?: string }[] = [];
   const decisions = [...(opts.decisions ?? [])];
@@ -82,12 +86,15 @@ export function fakeGemini(opts: {
       return json({ embedding: { values: [1, 0, 0] } });
     }
     if (url.includes(':generateContent') && body?.systemInstruction?.parts?.[0]?.text?.includes('دستیار فروش')) {
+      if (opts.timeoutModels?.includes(model!)) throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
       if (opts.failModels?.includes(model!)) return json({ error: 'limit' }, opts.failStatus ?? 503);
+      opts.onAssistantCall?.(calls.filter((c) => c.body?.systemInstruction?.parts?.[0]?.text?.includes('دستیار فروش')).length);
       const a = assistant.shift();
       if (!a || a instanceof Error) return json({ error: a?.message ?? 'no scripted assistant reply' }, 500);
       return json({ candidates: [{ content: { role: 'model', parts: a } }] });
     }
     if (url.includes(':generateContent') && body?.generationConfig?.responseJsonSchema?.properties?.relevant) {
+      if (opts.failModels?.includes(model!)) return json({ error: 'limit' }, opts.failStatus ?? 503);
       const r = relevance.length ? relevance.shift()! : true;
       if (r instanceof Error) return json({ error: r.message }, 500);
       return json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ relevant: r }) }] } }] });

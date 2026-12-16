@@ -132,6 +132,10 @@ function lastCustomerMessage(history: MessageRow[]): string | null {
   return null;
 }
 
+/** invocations (MonshiApp objects) in which the FAQ classification call failed = Gemini is unavailable right now */
+const classifyFailed = new WeakSet<MonshiApp>();
+export const geminiFailedThisInvocation = (app: MonshiApp): boolean => classifyFailed.has(app);
+
 export async function isEnabled(app: MonshiApp): Promise<boolean> {
   return !!app.cfg.geminiKey && (await app.ctx.getSetting('gemini_enabled')) === '1';
 }
@@ -160,7 +164,8 @@ async function postOnce(app: MonshiApp, key: string, path: string, body: unknown
 
 /**
  * One Gemini call. With the optional second key: a key that got a 429 in the last minute is skipped, and a 429 is
- * retried ONCE with the other key (same model). Without GEMINI_API_KEY_2 nothing changes.
+ * retried ONCE with the other key (same model) unless that one is cooling too (then it stays one call). Whichever key
+ * gets a 429 is remembered for a minute. Without GEMINI_API_KEY_2 nothing changes.
  */
 export async function post(app: MonshiApp, path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
   const k1 = app.cfg.geminiKey!;
@@ -168,14 +173,22 @@ export async function post(app: MonshiApp, path: string, body: unknown, timeoutM
   if (!k2 || k2 === k1) return postOnce(app, k1, path, body, timeoutMs);
   const now = app.apps.now().getTime();
   const cooling = (k: string) => (rateLimitedUntil.get(k) ?? 0) > now;
-  const [first, second] = cooling(k1) && !cooling(k2) ? [k2, k1] : [k1, k2];
+  const first = cooling(k1) && !cooling(k2) ? k2 : k1;
+  const second = first === k1 ? k2 : k1;
+  const tryKey = async (key: string): Promise<any> => {
+    try {
+      return await postOnce(app, key, path, body, timeoutMs);
+    } catch (err: any) {
+      if (err?.status === 429) rateLimitedUntil.set(key, now + KEY_COOLDOWN_MS);
+      throw err;
+    }
+  };
   try {
-    return await postOnce(app, first, path, body, timeoutMs);
+    return await tryKey(first);
   } catch (err: any) {
-    if (err?.status !== 429 || app.apps.budget.remaining() < 2) throw err;
-    rateLimitedUntil.set(first, now + KEY_COOLDOWN_MS);
+    if (err?.status !== 429 || cooling(second) || app.apps.budget.remaining() < 2) throw err;
     console.warn('⚠️ [Gemini] HTTP 429 on key ' + (first === k1 ? '1' : '2') + ', retrying with key ' + (first === k1 ? '2' : '1'));
-    return postOnce(app, second, path, body, timeoutMs);
+    return tryKey(second);
   }
 }
 
@@ -297,6 +310,7 @@ export async function getDecision(
     decision = await classify(app, text, candidates, historyText);
   } catch (err: any) {
     console.error('Gemini classification failed; falling back to keyword matching:', err?.message ?? err);
+    classifyFailed.add(app);
     return null;
   }
   const faq = decision.faq_id !== null ? candidates.find((c) => c.id === decision.faq_id) ?? null : null;
@@ -325,26 +339,47 @@ export const RELEVANCE_SYSTEM = 'تو فقط بررسی می‌کنی یک پا�
 const RELEVANCE_SCHEMA = { type: 'object', properties: { relevant: { type: 'boolean' } }, required: ['relevant'] };
 /** call budget that must remain for the rest of the pipeline (send, DB writes) after the check */
 const RELEVANCE_BUDGET_RESERVE = 6;
+/** when the check itself cannot run (429/5xx twice), only a keyword match at least this strong is sent anyway */
+export const STRONG_KEYWORD_SCORE = 3;
 
 /**
- * Does this FAQ really answer the customer's message? One Gemini call (active model, no retry). Anything but a clear
- * `true` — error, timeout, bad JSON, no budget — counts as «no»: the safe default is silence, not a wrong answer.
- * Gemini switched off (no key / setting) → true: the owner chose pure keyword matching. Logs every decision.
+ * Does this FAQ really answer the customer's message? One Gemini call on the active model; a 429/5xx is retried once on
+ * the fallback model.
+ *  - Gemini off, or the FAQ classification already failed in this invocation (Gemini is down): the check is skipped and
+ *    the keyword-matched FAQ goes out as it did before the check existed.
+ *  - Gemini answered: only a clear `relevant:true` sends.
+ *  - The check call failed (also after the retry), bad JSON, or no budget: send only a strong keyword match
+ *    (`keywordScore` ≥ STRONG_KEYWORD_SCORE); otherwise silence — the message takes the no-match path.
+ * Logs every decision.
  */
-export async function faqAnswersMessage(app: MonshiApp, text: string, faq: FaqRow): Promise<boolean> {
+export async function faqAnswersMessage(app: MonshiApp, text: string, faq: FaqRow, keywordScore = 0): Promise<boolean> {
   if (!(await isEnabled(app))) return true;
-  let relevant = false;
+  if (classifyFailed.has(app)) {
+    console.log(`🔎 [Monshi] FAQ relevance: faq ${faq.id} skipped (Gemini unavailable) → sent`);
+    return true;
+  }
+  let relevant: boolean;
   let why = '';
   try {
     if (app.apps.budget.remaining() < RELEVANCE_BUDGET_RESERVE) throw new Error('call budget');
-    const data = await post(app, `/models/${await activeGenerationModel(app)}:generateContent`, {
+    const body = {
       systemInstruction: { parts: [{ text: RELEVANCE_SYSTEM }] },
       contents: [{ role: 'user', parts: [{ text: `پیام مشتری: ${text.slice(0, 300)}\nسوال FAQ: ${faq.question.slice(0, 200)}\nپاسخ FAQ: ${faq.answer.slice(0, 300)}` }] }],
       generationConfig: { responseMimeType: 'application/json', temperature: 0, responseJsonSchema: RELEVANCE_SCHEMA },
-    });
+    };
+    const ask = async (model: string) => post(app, `/models/${model}:generateContent`, body);
+    const model = await activeGenerationModel(app);
+    let data;
+    try {
+      data = await ask(model);
+    } catch (err: any) {
+      if (model === FALLBACK_GENERATION_MODEL || !(err?.status === 429 || err?.status >= 500) || app.apps.budget.remaining() < RELEVANCE_BUDGET_RESERVE) throw err;
+      data = await ask(FALLBACK_GENERATION_MODEL);
+    }
     relevant = JSON.parse(data.candidates[0].content.parts[0].text)?.relevant === true;
   } catch (err: any) {
-    why = ' (check failed: ' + (err?.message ?? err) + ')';
+    relevant = keywordScore >= STRONG_KEYWORD_SCORE;
+    why = ` (check failed: ${err?.message ?? err}; keyword score ${keywordScore} → ${relevant ? 'strong, sent' : 'weak, not sent'})`;
   }
   console.log(`🔎 [Monshi] FAQ relevance: faq ${faq.id} relevant=${relevant ? 'yes' : 'no'}${why}`);
   return relevant;

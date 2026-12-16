@@ -86,11 +86,11 @@ describe('FAQ relevance check before a keyword-matched answer', () => {
   });
 
   it('AI error → not sent (silence is the safe default)', async () => {
-    const g = fakeGemini({ relevance: [new Error('boom')] });
+    const g = fakeGemini({ relevance: [new Error('boom'), new Error('boom')] }); // the primary and the retry on the fallback model both fail
     const t = await setup(g);
     await ask(t);
     expect(businessReplies(t, CUST.id)).toEqual([]);
-    expect(g.relevanceCalls()).toHaveLength(1);
+    expect(g.relevanceCalls()).toHaveLength(2);
   });
 
   it('the decision is logged with the faq id', async () => {
@@ -114,5 +114,35 @@ describe('FAQ relevance check before a keyword-matched answer', () => {
     await ask(t);
     expect(businessReplies(t, CUST.id)).toEqual(['جمینای ۳۰۰ هزار']);
     expect(g.relevanceCalls()).toHaveLength(0);
+  });
+
+  it('(reviewer M4) Gemini outage: the FAQ classification failed → the relevance check is skipped and the keyword FAQ is sent as before', async () => {
+    const g = fakeGemini({ failEmbeddings: true });
+    const t = await setup(g);
+    await ask(t);
+    expect(businessReplies(t, CUST.id)).toEqual(['جمینای ۳۰۰ هزار']);
+    expect(g.relevanceCalls()).toHaveLength(0);
+  });
+
+  it('(reviewer M4) an error on the relevance call → one retry on the fallback model that decides', async () => {
+    const g = fakeGemini({ relevance: [new Error('429'), false] });
+    const t = await setup(g);
+    await ask(t);
+    expect(g.relevanceCalls().map((c) => c.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+    expect(businessReplies(t, CUST.id)).toEqual([]); // the fallback said no
+    const g2 = fakeGemini({ relevance: [new Error('503'), true] });
+    const t2 = await setup(g2);
+    await ask(t2);
+    expect(businessReplies(t2, CUST.id)).toEqual(['جمینای ۳۰۰ هزار']);
+  });
+
+  it('(reviewer M4) both relevance calls fail: a strong keyword match (score ≥ 3) is still sent, a weak one is not', async () => {
+    const g = fakeGemini({ relevance: [new Error('x'), new Error('x'), new Error('x'), new Error('x')] });
+    const t = await setup(g);
+    addFaq(t, { question: 'اشتراک چت', answer: 'جواب قوی', keywords: 'جمینای, پرو, اشتراک' });
+    await t.send('monshi', businessMessageUpdate(CUST, 'جمینای پرو اشتراک را از کجا بخرم؟')); // 3 specific keywords
+    expect(businessReplies(t, CUST.id)).toEqual(['جواب قوی']);
+    await t.send('monshi', businessMessageUpdate({ id: 7002, first_name: 'B' }, 'جمینای پرو را از کجا بخرم؟')); // 2 keywords of the first FAQ
+    expect(businessReplies(t, 7002)).toEqual([]);
   });
 });
