@@ -884,4 +884,12 @@ describe('assistant: availability words are whole words, quoted text exempt', ()
     await ask(t, 'پرداخت چجوریه؟');
     expect(rawBusinessReplies(t, CUST.id)).toEqual([INFO + AUTO_REPLY_FOOTER]);
   });
+
+  it('colloquial positives «موجوده» and «داریمش» are claims too: blocked for an unavailable product', () => {
+    const gone = grounding([], [2], '', [2]);
+    expect(validateAnswer('کلود موجوده', [2], gone).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('کلود رو داریمش', [2], gone).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('GPT موجوده', [1], grounding([], [1])).ok).toBe(true);
+    expect(availabilityClaims('موجودیش رو ببینید', '').positive).toBe(false); // still whole words
+  });
 });

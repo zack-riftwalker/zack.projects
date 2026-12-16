@@ -180,7 +180,7 @@ export function extractPrices(text: string): { values: number[]; unsafe: string[
 const W = (alternatives: string): RegExp => new RegExp(`(?<![\\p{L}\\p{N}])(?:${alternatives})(?![\\p{L}\\p{N}])`, 'giu');
 /** «not available / we don't sell it» (read on text where ZWNJ is already a space) */
 const NEGATIVE_AVAILABILITY = W("ناموجود|موجود\\s*(?:نیست|نمی\\s*باشد|نمی\\s*شود)|نداریم|ارائه\\s*نمی\\s*(?:دهیم|کنیم)|نمی\\s*فروشیم|not available|out of stock|(?:don't|do not)\\s+(?:sell|have)");
-const POSITIVE_AVAILABILITY = W('موجود|داریم|در\\s*دسترس|available|in stock');
+const POSITIVE_AVAILABILITY = W('موجود|موجوده|داریم|داریمش|در\\s*دسترس|available|in stock');
 
 /**
  * Stock claims in the ANSWER that are not simply quoted: an occurrence passes when the words around it (±10 chars) appear
