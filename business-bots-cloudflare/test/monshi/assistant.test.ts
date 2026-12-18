@@ -65,6 +65,18 @@ describe('assistant: validator', () => {
     expect(validateAnswer('بله، موجود است', [], empty).reasons).toContain('availability_mismatch');
     expect(validateAnswer('هست', [1], gGone).reasons).toContain('unknown_product_id');
   });
+  it('negative claim grounded in the store info «ارائه نمی‌دهیم» line', () => {
+    const info = 'ساعت کاری ۹ تا ۱۸\n🚫 این‌ها را ارائه نمی‌دهیم: کلاد (Claude) و میدجرنی.';
+    const faq = '\nفعلاً فعال‌سازی کلاد را انجام نمی‌دهیم، چون احراز هویت لازم دارد.';
+    const ans = 'فعلاً کلاد را ارائه نمی‌دهیم، چون احراز هویت لازم دارد و احتمال بن شدنش بالاست.';
+    const g = (quotable: string, ids: number[] = [], un: number[] = []) => grounding([], ids, quotable, un);
+    for (const t of [ans, 'Claude دارید؟ نه، فعلاً نداریم', 'میدجرنی نداریم']) expect(validateAnswer(t, [], g(info + faq)), t).toMatchObject({ ok: true });
+    expect(validateAnswer('Claude نداریم', [], g(info)).ok).toBe(true);
+    expect(validateAnswer(ans, [], g('ساعت کاری ۹ تا ۱۸')).reasons).toContain('availability_mismatch'); // no not-offered line
+    expect(validateAnswer('فعلاً جمنای نداریم', [], g(info)).reasons).toContain('availability_mismatch'); // not in the list
+    expect(validateAnswer('کلاد نداریم', [1], g(info, [1])).reasons).toContain('availability_mismatch'); // available catalog product
+    expect(validateAnswer('کلاد نداریم', [2], g(info, [2], [2])).ok).toBe(true); // paused «Claude Pro», no price
+  });
 
   it('(reviewer H2) price tricks are all rejected: number words, decimals, spaced digits, ranges, other currencies, kashida', () => {
     const g = grounding([2490000, 1900000]); // even a real price must not pass in these forms
