@@ -43,10 +43,9 @@ export async function cmdAskTest(ctx: MonshiCtx): Promise<void> {
   const r = await runAssistant(ctx.app, q, ctx.app.cfg.adminId);
   const tools = r.tools.length ? r.tools.map((t) => `• ${t.name}(${JSON.stringify(t.args)})`).join('\n') : '—';
   const verdict = r.verdict ? (r.verdict.ok ? '✅ تأیید' : '❌ رد: ' + r.verdict.reasons.join('، ')) : '—';
-  await ctx.reply(
+  const out =
     `🧪 آزمایش دستیار (چیزی برای مشتری ارسال نشد)\n\n` +
     (r.action === 'answer' ? `پاسخ:\n${r.text}` : `نتیجه: واگذاری به انسان (${r.why})`) +
-    `\n\nموضوع: ${r.topic ?? '—'}\nابزارها:\n${tools}\nاعتبارسنجی: ${verdict}`,
-    { link_preview_options: { is_disabled: true } },
-  );
+    `\n\nموضوع: ${r.topic ?? '—'}\nابزارها:\n${tools}\nاعتبارسنجی: ${verdict}`;
+  await ctx.reply(out.length > 4000 ? out.slice(0, 3990) + '\n…' : out, { link_preview_options: { is_disabled: true } });
 }

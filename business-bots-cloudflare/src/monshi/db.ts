@@ -80,6 +80,25 @@ export class MonshiDb {
     ).run();
   }
 
+  /** Atomic +1 of a counter kept in app_state (assistant caps); returns the new value. */
+  async bumpCounter(key: string, nowIso: string): Promise<number> {
+    const r = await this.q(
+      "INSERT INTO app_state (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1, updated_at = excluded.updated_at RETURNING value",
+      key, nowIso,
+    ).first<{ value: string }>();
+    return Number(r?.value ?? 0);
+  }
+
+  /** true = this call created the key (first time), false = it already existed. */
+  async insertOnce(key: string, nowIso: string): Promise<boolean> {
+    return (await this.q("INSERT OR IGNORE INTO app_state (key, value, updated_at) VALUES (?, '1', ?)", key, nowIso).run()).meta.changes === 1;
+  }
+
+  /** The hourly per-chat assistant counters (assistant_chat:*) older than the cutoff — the only keys this touches. */
+  async deleteAssistantCountersBefore(cutoffIso: string): Promise<void> {
+    await this.q("DELETE FROM app_state WHERE key LIKE 'assistant_chat:%' AND updated_at < ?", cutoffIso).run();
+  }
+
   /** Merges `patchJson` into a JSON value only while `guardPath` still equals `guard`; true = it did. */
   async patchAppStateJson(key: string, guardPath: string, guard: string | null, patchJson: string): Promise<boolean> {
     const r = await this.q(

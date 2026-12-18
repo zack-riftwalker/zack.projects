@@ -15,7 +15,7 @@ import type { MonshiCtx } from '../types';
 import { notifyAll } from './common';
 import { isEitaaChat } from '../eitaa/client';
 import { autoReplyText } from '../autoLabel';
-import { assistantAnswer, isAssistantOn } from '../services/assistant';
+import { assistantAnswer, hashText, isAssistantOn, MIN_BUDGET } from '../services/assistant';
 
 const replaceSalesBot = async (app: MonshiApp, text: string | null) =>
   (text || '').replaceAll('{sales_bot}', (await app.ctx.getSetting('sales_bot')) || '');
@@ -137,15 +137,35 @@ async function sendAutoReplyOnce(
 
 /**
  * The grounded assistant (off by default: /assistant on) answers where the bot would otherwise hand off or record
- * «unanswered». true = the customer got a validated answer (marked answered, read); false = carry on as before.
+ * «unanswered». The answer is claimed first (same question within the cooldown = not answered twice) and released when
+ * the run ends in a handoff. true = the customer got a validated answer (marked answered, read); false = carry on as before.
  */
-async function tryAssistant(app: MonshiApp, chatId: number, messageId: number, bcid: string, text: string | null): Promise<boolean> {
-  if (!text || !(await isAssistantOn(app))) return false;
-  return assistantAnswer(app, text, chatId, async (answer) => {
-    const key = 'assistant:' + normalizeText(text).slice(0, 80);
-    const r = await sendAutoReplyOnce(app, chatId, messageId, bcid, key, answer, 'assistant');
-    return r !== 'failed';
-  });
+async function tryAssistant(app: MonshiApp, chatId: number, messageId: number, bcid: string, text: string | null, startedAt: number): Promise<boolean> {
+  if (!text || !(await isAssistantOn(app)) || app.apps.budget.remaining() < MIN_BUDGET) return false;
+  const norm = normalizeText(text).toLowerCase();
+  const key = 'assistant:' + hashText(norm);
+  const claim = await rules.claimAutoReply(app, chatId, key);
+  if (!claim) { // the same question was answered a moment ago
+    await app.db.markMessageAnswered(chatId, messageId, 'assistant');
+    await markRead(app, bcid, chatId, messageId);
+    return true;
+  }
+  const sent = await assistantAnswer(app, text, chatId, async (answer) => {
+    try {
+      await sendReply(app, chatId, answer, bcid);
+      return true;
+    } catch (err: any) {
+      console.error(`Failed to send the assistant answer to chat ${chatId}`, err?.message ?? err);
+      return false;
+    }
+  }, startedAt);
+  if (!sent) {
+    await claim.release();
+    return false;
+  }
+  await app.db.markMessageAnswered(chatId, messageId, 'assistant');
+  await markRead(app, bcid, chatId, messageId);
+  return true;
 }
 
 /** Generic «use the sales bot» answer for price questions without an FAQ. true = handled. */
@@ -238,6 +258,7 @@ async function autoRespond(
   sender: NonNullable<MonshiCtx['businessMessage']>['from'], messageType: string, text: string | null,
   messageRowId: number, isNewCustomer: boolean, customer: Awaited<ReturnType<MonshiApp['db']['upsertCustomer']>>['customer'],
 ): Promise<boolean> {
+  const started = Date.now(); // the assistant's deadline counts from here
   // 3) automation off or chat paused → store only
   if (!(await rules.isAutomationEnabled(app)) || rules.isChatPaused(customer, app.apps.now())) return false;
 
@@ -285,10 +306,10 @@ async function autoRespond(
       // keywords can't read intent.
       const midBand = geminiResult.decision.action === 'FAQ_ANSWER';
       const keywordMatch = midBand ? faq.findBestMatch(text, await app.ctx.getEnabledFaqs()) : null;
-      if (keywordMatch && keywordMatch.faq.id === geminiResult.faq?.id && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq))) {
+      if (keywordMatch && keywordMatch.faq.id === geminiResult.faq?.id && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq, keywordMatch.score))) {
         matchedFaq = keywordMatch.faq;
       } else {
-        if (midBand && (await tryAssistant(app, chatId, msg.message_id, bcid, text))) return false;
+        if (midBand && (await tryAssistant(app, chatId, msg.message_id, bcid, text, started))) return false;
         // mid-band price question without an FAQ → point to the sales bot instead of notifying the owner
         if (midBand && text && faq.isPriceQuery(normalizeText(text))) {
           if (await sendPriceFallback(app, chatId, msg.message_id, bcid)) return false;
@@ -309,7 +330,7 @@ async function autoRespond(
   if (matchedFaq === null) {
     const keywordMatch = faq.findBestMatch(text, await app.ctx.getEnabledFaqs());
     // a keyword hit alone proves little: Gemini confirms the FAQ really answers this message, else it's «no match»
-    if (keywordMatch && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq))) matchedFaq = keywordMatch.faq;
+    if (keywordMatch && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq, keywordMatch.score))) matchedFaq = keywordMatch.faq;
   }
 
   // keyword fallback when Gemini was off/failed or did not detect order_status
@@ -327,7 +348,7 @@ async function autoRespond(
 
   // no match → record for repeated-unanswered detection
   if (text) {
-    if (await tryAssistant(app, chatId, msg.message_id, bcid, text)) return false;
+    if (await tryAssistant(app, chatId, msg.message_id, bcid, text, started)) return false;
     await app.db.recordUnanswered(chatId, text, normalizeText(text), messageRowId);
     // price question without an FAQ → point to the sales bot
     if (faq.isPriceQuery(normalizeText(text))) {

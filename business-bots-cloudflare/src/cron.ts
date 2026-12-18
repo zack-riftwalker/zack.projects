@@ -51,6 +51,7 @@ export async function runCron(env: Env, now: Date = new Date(), deps: Deps = {})
     await guarded('notify-links-cleanup', async () => {
       if ((await monshi.ctx.getState('notify_links_cleanup_day')) === t.day) return;
       await monshi.db.deleteNotifyLinksBefore(utcIsoNow(new Date(now.getTime() - 30 * 86400000)));
+      await monshi.db.deleteAssistantCountersBefore(new Date(now.getTime() - 2 * 3600_000).toISOString()); // hourly per-chat assistant counters
       await monshi.ctx.setState('notify_links_cleanup_day', t.day);
     });
   }

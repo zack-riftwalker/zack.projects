@@ -6,8 +6,8 @@ export interface MonshiConfig {
   notifyIds: number[];
   allNotifyIds: number[];
   geminiKey: string | null;
-  /** optional second key: used when the first one hits HTTP 429 */
-  geminiKey2: string | null;
+  /** every distinct, non-empty Gemini key in order (GEMINI_API_KEY, _2, _3): the next one is tried on HTTP 429 */
+  geminiKeys: string[];
 }
 
 /** Returns null (bot disabled) unless a token and a valid admin user id are configured. */
@@ -19,6 +19,6 @@ export function monshiConfig(env: Env): MonshiConfig | null {
     token: env.MONSHI_BOT_TOKEN, adminId, notifyIds,
     allNotifyIds: [adminId, ...notifyIds.filter((i) => i !== adminId)],
     geminiKey: env.GEMINI_API_KEY || null,
-    geminiKey2: env.GEMINI_API_KEY_2 || null,
+    geminiKeys: [...new Set([env.GEMINI_API_KEY, env.GEMINI_API_KEY_2, env.GEMINI_API_KEY_3].filter((k): k is string => !!k))],
   };
 }

@@ -4,13 +4,17 @@ import { businessMessageUpdate, textUpdate } from '../helpers/updates';
 import { q } from '../helpers/seed';
 import { CUST, addFaq, answeredBy, connect, fakeGemini, getSetting, rawBusinessReplies, setHours, setSetting } from '../helpers/monshi';
 import { AUTO_REPLY_FOOTER } from '../../src/monshi/autoLabel';
-import { buildHistoryBlock, isSmallTalk, needsHandoff, DEFAULT_DAILY_CAP, extractPrices, hasLuhnCard, isInjectionAttempt, isSensitiveQuery, storeInfoError, validateAnswer, type Grounding } from '../../src/monshi/services/assistant';
+import { MonshiDb } from '../../src/monshi/db';
+import { buildHistoryBlock, isSmallTalk, needsHandoff, availabilityClaims, DEFAULT_DAILY_CAP, extractPrices, hasCardNumber, redactCards, runAssistant, isInjectionAttempt, isSensitiveQuery, storeInfoError, validateAnswer, type Grounding } from '../../src/monshi/services/assistant';
 import { GENERATION_MODEL } from '../../src/monshi/services/gemini';
 
 const fa = (n: number) => n.toLocaleString('fa-IR');
 const call = (name: string, args: any) => [{ functionCall: { name, args } }];
 const final = (o: object) => [{ text: JSON.stringify(o) }];
-const grounding = (prices: number[], ids: number[] = [1], quotable = ''): Grounding => ({ prices: new Set(prices), productIds: new Set(ids), quotable });
+const grounding = (prices: number[], ids: number[] = [1], quotable = '', unavailable: number[] = []): Grounding => ({
+  productPrices: new Map(ids.map((id) => [id, new Set(prices)])), productIds: new Set(ids),
+  availableIds: new Set(ids.filter((i) => !unavailable.includes(i))), unavailableIds: new Set(unavailable), quotable,
+});
 
 describe('assistant: model', () => {
   it('uses gemini-3.5-flash-lite', () => expect(GENERATION_MODEL).toBe('gemini-3.5-flash-lite'));
@@ -47,19 +51,49 @@ describe('assistant: validator', () => {
     expect(ok('بخر t.me/somebot').reasons).toContain('link');
     expect(validateAnswer('سلام', [99], grounding([])).reasons).toContain('unknown_product_id');
   });
-  it('negative availability («we don\'t have it») is fine after a search even with zero results; positive claims still need a product', () => {
-    const searched = { ...grounding([], []), searched: true };
-    for (const t of ['فعلاً کلاد نداریم', 'این محصول موجود نیست', 'کلاد را ارائه نمی‌دهیم', 'ناموجود است', 'کلاد رو نمی‌فروشیم']) expect(validateAnswer(t, [], searched), t).toMatchObject({ ok: true });
-    for (const t of ['فعلاً کلاد نداریم', 'ناموجود است']) expect(validateAnswer(t, [], grounding([], [])).reasons, t).toContain('availability_without_tool'); // no search at all
-    expect(validateAnswer('بله، موجود است', [], searched).reasons).toContain('availability_without_tool');
-    expect(validateAnswer('کلاد نداریم ولی GPT موجود است', [], searched).reasons).toContain('availability_without_tool');
-    expect(validateAnswer('کلاد نداریم ولی GPT موجود است', [1], { ...searched, productIds: new Set([1]) }).ok).toBe(true);
+  it('availability claims must match is_available of the products the answer is about', () => {
+    const gAvail = grounding([], [1], '', []); // product 1 is available
+    const gGone = grounding([], [2], '', [2]); // product 2 is not
+    expect(validateAnswer('بله، موجود است', [1], gAvail).ok).toBe(true);
+    expect(validateAnswer('بله، موجود است', [2], gGone).reasons).toContain('availability_mismatch'); // کلود is_available=0 → «موجود است» is wrong
+    expect(validateAnswer('فعلاً ناموجود است', [1], gAvail).reasons).toContain('availability_mismatch'); // GPT is available → «ناموجود» is wrong
+    expect(validateAnswer('فعلاً ناموجود است', [2], gGone).ok).toBe(true);
+    expect(validateAnswer('بله کلاد داریم', [], grounding([], [])).reasons).toContain('availability_mismatch'); // no tool at all
+    expect(validateAnswer('کلاد نداریم', [], grounding([], [])).reasons).toContain('availability_mismatch'); // never searched
+    const empty = { ...grounding([], []), searched: true, emptySearch: true }; // searched, nothing found
+    for (const t of ['فعلاً کلاد نداریم', 'این محصول موجود نیست', 'کلاد را ارائه نمی‌دهیم', 'کلاد رو نمی‌فروشیم']) expect(validateAnswer(t, [], empty), t).toMatchObject({ ok: true });
+    expect(validateAnswer('بله، موجود است', [], empty).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('هست', [1], gGone).reasons).toContain('unknown_product_id');
   });
 
-  it('an availability claim needs a product from a tool', () => {
-    expect(validateAnswer('بله موجود است', [], grounding([], [])).reasons).toContain('availability_without_tool');
-    expect(validateAnswer('بله موجود است', [1], grounding([], [1])).ok).toBe(true);
-    expect(validateAnswer('فعلاً ناموجود است', [], grounding([], [])).ok).toBe(false);
+  it('(reviewer H2) price tricks are all rejected: number words, decimals, spaced digits, ranges, other currencies, kashida', () => {
+    const g = grounding([2490000, 1900000]); // even a real price must not pass in these forms
+    for (const t of [
+      'قیمتش یک میلیون و نهصد هزار تومان است', 'حدود نیم میلیون', 'قیمت ۱٫۲ میلیون تومان', 'قیمت ۱/۲ میلیون', 'قیمت ۱ ۹۹۰ ۰۰۰', 'قیمت ۱\u00a0۹۹۰\u00a0۰۰۰',
+      'قیمت ۱\u2009۹۹۰\u2009۰۰۰', 'قیمت ۱\u200c۹۹۰\u200c۰۰۰', 'بین ۱ تا ۲ میلیون', '۱-۲ میلیون', '۱–۲ میلیون', 'قیمت ۲۰ دلار', '$25', '۲۹۹k', '۲۹۹K', '۳T',
+      'قیمت ۲۹۹ (هزار تومان)', '۱۹۹ هـزار', '۲,۴۹۰,۰۰۰ ریال', 'تخفیف ۲۰٪', '۲۰%', 'قیمت دو میلیون', 'پنج هزار تومان', 'بیست هزار',
+    ]) expect(validateAnswer(t, [1], g).ok, t).toBe(false);
+  });
+  it('the same prices in the plain accepted forms still pass', () => {
+    const g = grounding([2490000, 1990000]);
+    for (const t of ['قیمت ۲٬۴۹۰٬۰۰۰ تومان', 'قیمت ۲٫۴۹ میلیون تومان', 'قیمت ۲۴۹۰ هزار تومان', 'قیمت ۱٬۹۹۰٬۰۰۰ تومان']) expect(validateAnswer(t, [1], g).ok, t).toBe(true);
+  });
+  it('(reviewer M1) prices belong to the products named in used_product_ids', () => {
+    const g: Grounding = { ...grounding([], [1, 2]), productPrices: new Map([[1, new Set([2490000])], [2, new Set([900000])]]) };
+    expect(validateAnswer('قیمت ۲٬۴۹۰٬۰۰۰ تومان', [1], g).ok).toBe(true);
+    expect(validateAnswer('قیمت ۹۰۰٬۰۰۰ تومان', [1], g).reasons).toContain('price_mismatch:900000'); // another product's price
+    expect(validateAnswer('قیمت ۲٬۴۹۰٬۰۰۰ تومان', [], g).reasons).toContain('price_mismatch:2490000'); // no product named
+  });
+  it('(reviewer M2) discounts, percentages and «done» claims in the OUTPUT go to the owner; the input list grew', () => {
+    const g = grounding([]);
+    for (const t of ['برات تخفیف می‌دم', 'رایگان است', 'پرداختت انجام شد', 'بازپرداخت می‌شود', 'سفارش ارسال شد', '۱۰ درصد کمتر']) expect(validateAnswer(t, [], g).ok, t).toBe(false);
+    for (const x of ['آف دارید؟', 'میخوام با مسئول صحبت کنم', 'پولمو برگردونید', 'discount code?']) expect(isSensitiveQuery(x), x).toBe(true);
+  });
+  it('(reviewer L2/L3) bare domains, dot-ir, any @handle and over-long answers are rejected', () => {
+    const g = grounding([]);
+    for (const t of ['برو gpt.plus', 'سایت shop dot ir', 'به @ab بگو', 'shop.ir']) expect(validateAnswer(t, [], g).reasons, t).toContain('link');
+    expect(validateAnswer('ا'.repeat(801), [], g).reasons).toContain('too_long');
+    expect(validateAnswer('ا'.repeat(800), [], g).reasons).not.toContain('too_long');
   });
   it('extractPrices understands units', () => {
     expect(extractPrices('۲.۴۹ میلیون و ۳۰۰ هزار و ۱۲٬۰۰۰ تومان').values).toEqual([2490000, 300000, 12000]);
@@ -180,15 +214,15 @@ describe('assistant: pipeline', () => {
   });
 
   it('search_faq with no keyword hit hands the model all enabled FAQs (max 15, 400 chars) and their text is quotable', async () => {
-    const g = fakeGemini({ assistant: [call('search_faq', { query: 'فرق پلاس و بیزنس' }), answer('پلاس ۲۰ دلار است.', [], 'faq')] });
+    const g = fakeGemini({ assistant: [call('search_faq', { query: 'فرق پلاس و بیزنس' }), answer('هزینه ارسال ۱۵٬۰۰۰ تومان است.', [], 'faq')] });
     const t = await setup(g);
     setSetting(t, 'assistant_enabled', '1');
-    for (let i = 0; i < 20; i++) addFaq(t, { question: `سؤال ${i}`, answer: i === 0 ? 'پلاس ۲۰ دلار است. ' + 'ی'.repeat(600) : 'جواب', keywords: `کلید${i}` });
+    for (let i = 0; i < 20; i++) addFaq(t, { question: `سؤال ${i}`, answer: i === 0 ? 'هزینه ارسال ۱۵۰۰۰ تومان است. ' + 'ی'.repeat(600) : 'جواب', keywords: `کلید${i}` });
     await ask(t, 'فرق پلاس و بیزنس چیه؟');
     const faqs = g.assistantCalls()[1].body.contents.at(-1).parts[0].functionResponse.response.result.faqs;
     expect(faqs).toHaveLength(15);
     expect(faqs[0].answer.length).toBe(400);
-    expect(rawBusinessReplies(t, CUST.id)).toHaveLength(1); // «۲۰» is under 1000 → fine; the FAQ text was quotable
+    expect(rawBusinessReplies(t, CUST.id)).toHaveLength(1); // the price comes from the FAQ text the model saw → quotable
   });
 
   it('search_faq keeps the top-3 path when there are keyword hits', async () => {
@@ -362,9 +396,11 @@ describe('assistant: prompt-injection guard', () => {
     expect(validateAnswer('بخر از https://shop.ir', [], g).reasons).toContain('link');
     expect(validateAnswer('shop.ir', [], g).reasons).toContain('link');
     expect(validateAnswer('کارت 4539 1488 0343 6467', [], g).reasons).toContain('card_number'); // Luhn-valid 16 digits
-    expect(hasLuhnCard('4539148803436467')).toBe(true);
-    expect(hasLuhnCard('378282246310005')).toBe(true); // 15-digit card
-    expect(hasLuhnCard('4539148803436468')).toBe(false);
+    expect(hasCardNumber('4539148803436467')).toBe(true);
+    expect(hasCardNumber('378282246310005')).toBe(true); // 15-digit card
+    expect(hasCardNumber('4539148803436467')).toBe(true);
+    expect(hasCardNumber('378282246310006')).toBe(false); // 15 digits failing Luhn is not a card
+    expect(hasCardNumber('09121234567')).toBe(false);
     expect(validateAnswer('سلام و درود', [], g).ok).toBe(true);
   });
 });
@@ -428,8 +464,8 @@ describe('assistant: POST /monshi/ask_test', () => {
     expect((await post(t, { q: 'سلام' }, { 'x-ask-test-token': 'abc' })).status).toBe(404);
     (t.env as any).ASK_TEST_TOKEN = '';
     expect((await post(t, { q: 'سلام' }, { 'x-ask-test-token': '' })).status).toBe(404);
-    (t.env as any).ASK_TEST_TOKEN = 'secret-1';
-    expect((await post(t, { q: 'سلام' }, { 'x-ask-test-token': 'secret-2' })).status).toBe(401);
+    (t.env as any).ASK_TEST_TOKEN = 'secret-1-secret-1-secret-1-secret-1';
+    expect((await post(t, { q: 'سلام' }, { 'x-ask-test-token': 'secret-2-secret-2-secret-2-secret-2' })).status).toBe(401);
     expect((await post(t, { q: 'سلام' })).status).toBe(401);
     expect(g.assistantCalls()).toHaveLength(0);
   });
@@ -437,10 +473,10 @@ describe('assistant: POST /monshi/ask_test', () => {
   it('200 with {action,text,topic,why,verdict,tools}; sends nothing, writes no counters', async () => {
     const g = fakeGemini({ assistant: [call('search_products', { query: 'GPT' }), final({ action: 'answer', text: `قیمت ${fa(2490000)} تومان`, used_product_ids: [1], topic: 'price_stock' })] });
     const t = await setup(g);
-    (t.env as any).ASK_TEST_TOKEN = 'secret-1';
+    (t.env as any).ASK_TEST_TOKEN = 'secret-1-secret-1-secret-1-secret-1';
     t.tg.reset();
     const before = q(t.monshiDb, 'SELECT key, value FROM app_state ORDER BY key');
-    const res = await post(t, { q: 'GPT Plus چنده؟', chat_id: 555 }, { 'x-ask-test-token': 'secret-1' });
+    const res = await post(t, { q: 'GPT Plus چنده؟', chat_id: 555 }, { 'x-ask-test-token': 'secret-1-secret-1-secret-1-secret-1' });
     expect(res.status).toBe(200);
     const out: any = await res.json();
     expect(out).toMatchObject({ action: 'answer', text: `قیمت ${fa(2490000)} تومان`, topic: 'price_stock', why: '', verdict: { ok: true, reasons: [] } });
@@ -453,8 +489,8 @@ describe('assistant: POST /monshi/ask_test', () => {
   it('rejects a bad body (400): missing/too long q, invalid JSON; tool results are truncated', async () => {
     const g = fakeGemini({ assistant: [call('search_faq', { query: 'x' }), final({ action: 'handoff', text: '', used_product_ids: [], topic: 'faq' })] });
     const t = await setup(g);
-    (t.env as any).ASK_TEST_TOKEN = 'secret-1';
-    const h = { 'x-ask-test-token': 'secret-1' };
+    (t.env as any).ASK_TEST_TOKEN = 'secret-1-secret-1-secret-1-secret-1';
+    const h = { 'x-ask-test-token': 'secret-1-secret-1-secret-1-secret-1' };
     expect((await post(t, {}, h)).status).toBe(400);
     expect((await post(t, { q: 'ا'.repeat(501) }, h)).status).toBe(400);
     addFaq(t, { question: 'x', answer: 'ی'.repeat(3000), keywords: 'x' });
@@ -507,13 +543,354 @@ describe('gemini: optional second API key', () => {
       await ask(t);
       expect(g.assistantCalls().map((c) => [c.key, c.model])).toEqual([
         ['k-c1', 'gemini-3.5-flash-lite'], ['k-c2', 'gemini-3.5-flash-lite'], // other key first…
-        ['k-c2', 'gemini-3.1-flash-lite'], ['k-c1', 'gemini-3.1-flash-lite'], // …both limited → the fallback model (it also tries each key once)
+        ['k-c1', 'gemini-3.1-flash-lite'], // …both keys cooling → the fallback model gets ONE call only
       ]);
       expect(logs.length).toBeGreaterThan(0);
       expect(logs.join('\n')).not.toMatch(/k-c[12]/);
     } finally {
       w.mockRestore();
     }
+  });
+});
+
+describe('assistant: reviewer fixes', () => {
+  const answer = (text: string, ids: number[] = [1], topic = 'price_stock') => final({ action: 'answer', text, used_product_ids: ids, topic });
+  const apps = (t: Awaited<ReturnType<typeof setup>>) => t.apps().monshi!;
+  const enable = (t: Awaited<ReturnType<typeof setup>>) => setSetting(t, 'assistant_enabled', '1');
+  const unansweredCount = (t: Awaited<ReturnType<typeof setup>>) => q(t.monshiDb, 'SELECT COUNT(*) AS n FROM unanswered')[0].n as number;
+
+  it('H1: 20 parallel get_product calls: at most 3 run per round, 6 per run, the rest get {error:"too many calls"}; the catalog is loaded once', async () => {
+    const twenty = Array.from({ length: 20 }, (_, i) => ({ functionCall: { name: 'get_product', args: { id: (i % 2) + 1 } } }));
+    const g = fakeGemini({ assistant: [twenty, twenty, [...twenty], answer('سلام', [], 'greeting')] });
+    const t = await setup(g);
+    enable(t);
+    t.monshiDb.log.length = 0;
+    await ask(t);
+    const results = g.assistantCalls().slice(1).map((c) => c.body.contents.at(-1).parts.map((p: any) => p.functionResponse.response.result));
+    expect(results[0].filter((r: any) => r.error === 'too many calls')).toHaveLength(17);
+    expect(results[0].filter((r: any) => !r.error)).toHaveLength(3);
+    expect(results[1].filter((r: any) => !r.error)).toHaveLength(3); // 6 in total
+    expect(results[2].every((r: any) => r.error === 'too many calls')).toBe(true);
+    expect(t.storeDb.log.filter((x) => x.includes('FROM customer_products') && x.includes('is_active')).length).toBeLessThanOrEqual(1);
+  });
+
+  it('H1: the budget running low in the middle of a run is a handoff and the owner STILL gets the notification and the unanswered row', async () => {
+    let drain: (() => void) | null = null;
+    const g = fakeGemini({ onAssistantCall: () => drain?.(), assistant: [call('get_product', { id: 1 }), answer('نباید برسد')] });
+    const t = await setup(g);
+    enable(t);
+    t.deps.onBudget = (b) => { drain = () => b.take(b.remaining() - 9); };
+    await ask(t);
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
+    expect(unansweredCount(t)).toBeGreaterThan(0);
+    expect(t.tg.texts(OWNER.id).length).toBeGreaterThan(0);
+    expect(g.assistantCalls()).toHaveLength(1);
+  });
+
+  it('H1: a run that starts with too little budget hands off without counting', async () => {
+    const g = fakeGemini({ assistant: [answer('نباید برسد')] });
+    const t = await setup(g);
+    enable(t);
+    t.deps.onBudget = (b) => b.take(34);
+    await ask(t);
+    expect(g.assistantCalls()).toHaveLength(0);
+    expect(q(t.monshiDb, "SELECT key FROM app_state WHERE key LIKE 'assistant_%'")).toEqual([]); // M6: not counted
+    expect(t.tg.texts(OWNER.id).length).toBeGreaterThan(0);
+  });
+
+  it('H3 (pipeline): کلود is_available=0 answered «موجود است» is not sent; GPT answered «ناموجود» is not sent; the truthful versions are', async () => {
+    for (const [name, text, id, sent] of [['کلود', 'کلود موجود است', 2, false], ['GPT', 'GPT Plus ناموجود است', 1, false], ['کلود', 'کلود فعلاً ناموجود است', 2, true], ['GPT', 'GPT Plus موجود است', 1, true]] as const) {
+      const g = fakeGemini({ assistant: [call('search_products', { query: name }), answer(text, [id], 'product_info')] });
+      const t = await setup(g);
+      enable(t);
+      await ask(t, name + ' را دارید؟');
+      expect(rawBusinessReplies(t, CUST.id).length, text).toBe(sent ? 1 : 0);
+    }
+  });
+
+  it('H4: past the deadline there is no call; the per-call timeout shrinks to the time left; a TIMEOUT is not retried on the fallback model', async () => {
+    const g = fakeGemini({ assistant: [answer('سلام', [], 'greeting')] });
+    const t = await setup(g);
+    expect((await runAssistant(apps(t), 'سلام قیمت چنده', CUST.id, { startedAt: Date.now() - 31_000 })).why).toBe('deadline');
+    expect(g.assistantCalls()).toHaveLength(0);
+    const spy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      await runAssistant(apps(t), 'سلام قیمت چنده', CUST.id, { startedAt: Date.now() - 20_000 }); // 35 − 20 − 5 = 10 s left
+      expect(Math.max(...spy.mock.calls.map((c) => Number(c[0])))).toBeLessThanOrEqual(10_000);
+    } finally {
+      spy.mockRestore();
+    }
+    const g2 = fakeGemini({ timeoutModels: ['gemini-3.5-flash-lite'], assistant: [answer('نباید برسد')] });
+    const t2 = await setup(g2);
+    expect((await runAssistant(apps(t2), 'سلام قیمت چنده', CUST.id)).action).toBe('handoff');
+    expect(g2.assistantCalls()).toHaveLength(1); // no second try after a timeout
+  });
+
+  it('M3: card numbers in any layout are caught (double spaces, / _ ZWNJ, Persian digits) in store info, FAQ answers and terms', async () => {
+    const cards = ['6037  9971  1234  5678', '6037/9971/1234/5678', '6037_9971_1234_5678', '6037\u200c9971\u200c1234\u200c5678', '۶۰۳۷ ۹۹۷۱ ۱۲۳۴ ۵۶۷۸', '6037-9971-1234-5678', '4539 1488 0343 6467'];
+    for (const c of cards) {
+      expect(hasCardNumber(c), c).toBe(true);
+      expect(storeInfoError('کارت ' + c), c).toContain('شماره‌کارت');
+      expect(redactCards('کارت ' + c)).not.toMatch(/6037|۶۰۳۷|4539/);
+    }
+    expect(redactCards('تحویل ۱۵ دقیقه، ۳ ماه')).toBe('تحویل ۱۵ دقیقه، ۳ ماه'); // everything else untouched
+    const g = fakeGemini({ assistant: [call('get_product', { id: 1 }), call('search_faq', { query: 'کارت' }), answer('سلام', [], 'greeting')] });
+    const t = await setup(g);
+    enable(t);
+    q(t.storeDb, "UPDATE customer_products SET terms_text = 'شرایط ۱۲۳. کارت ۶۰۳۷ ۹۹۷۱ ۱۲۳۴ ۵۶۷۸' WHERE id = 1");
+    addFaq(t, { question: 'پرداخت', answer: 'واریز به 6037  9971  1234  5678', keywords: 'کارت' });
+    await ask(t);
+    const seen = JSON.stringify(g.assistantCalls().map((c) => c.body.contents));
+    expect(seen).not.toMatch(/6037|۶۰۳۷/);
+    expect(seen).toContain('شرایط');
+  });
+
+  it('M6: counters are one atomic UPSERT…RETURNING; a DB error fails CLOSED; only assistant_chat:* rows older than 2 h are cleaned', async () => {
+    const g = fakeGemini({ assistant: [answer('سلام', [], 'greeting')] });
+    const t = await setup(g);
+    enable(t);
+    t.monshiDb.log.length = 0;
+    await ask(t);
+    expect(t.monshiDb.log.filter((x) => /RETURNING value/.test(x))).toHaveLength(2); // chat + day, one statement each
+    const bump = vi.spyOn(MonshiDb.prototype, 'bumpCounter').mockRejectedValue(new Error('D1 down'));
+    const g2 = fakeGemini({ assistant: [answer('نباید برسد')] });
+    const t2 = await setup(g2);
+    enable(t2);
+    try {
+      await ask(t2);
+    } finally {
+      bump.mockRestore();
+    }
+    expect(g2.assistantCalls()).toHaveLength(0);
+    expect(rawBusinessReplies(t2, CUST.id)).toEqual([]);
+    // cleanup
+    const t3 = await setup(fakeGemini());
+    const ins = (k: string, at: string) => q(t3.monshiDb, 'INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)', k, '1', at);
+    ins('assistant_chat:1:100', '2026-12-16T00:00:00.000Z');
+    ins('assistant_chat:2:200', '2026-12-17T00:25:00.000Z');
+    ins('assistant_day:2026-12-16', '2026-12-16T00:00:00.000Z');
+    ins('other_key', '2020-01-01T00:00:00.000Z');
+    await t3.cron(new Date('2026-12-17T00:30:00Z')); // 04:00 Tehran
+    const keys = q(t3.monshiDb, "SELECT key FROM app_state WHERE key IN ('assistant_chat:1:100','assistant_chat:2:200','assistant_day:2026-12-16','other_key') ORDER BY key").map((r) => r.key);
+    expect(keys).toEqual(['assistant_chat:2:200', 'assistant_day:2026-12-16', 'other_key']);
+  });
+
+  it('L1: ASK_TEST_TOKEN under 24 characters is no token (404); auth comes before the method check', async () => {
+    const t = await setup(fakeGemini());
+    const req = (method: string, token?: string) => t.worker.fetch(new Request('https://example.test/monshi/ask_test', { method, body: method === 'POST' ? '{"q":"x"}' : undefined, headers: token ? { 'x-ask-test-token': token } : {} }), t.env, {} as any);
+    (t.env as any).ASK_TEST_TOKEN = 'short-token';
+    expect((await req('POST', 'short-token')).status).toBe(404);
+    const long = 'L'.repeat(24);
+    (t.env as any).ASK_TEST_TOKEN = long;
+    expect((await req('GET', 'wrong')).status).toBe(401);
+    expect((await req('GET')).status).toBe(401);
+    expect((await req('GET', long)).status).toBe(405);
+  });
+
+  it('L4: the dedup key is the whole text (same 80-char prefix = different questions); a handoff releases the claim', async () => {
+    const g = fakeGemini({ assistant: [answer('جواب ۱', [], 'faq'), answer('جواب ۲', [], 'faq')] });
+    const t = await setup(g);
+    enable(t);
+    const prefix = 'ا'.repeat(90);
+    await t.send('monshi', businessMessageUpdate(CUST, prefix + ' الف'));
+    await t.send('monshi', businessMessageUpdate(CUST, prefix + ' ب'));
+    expect(rawBusinessReplies(t, CUST.id)).toHaveLength(2);
+    const g2 = fakeGemini({ assistant: [final({ action: 'handoff', text: '', used_product_ids: [], topic: 'other' }), answer('بعد', [], 'faq')] });
+    const t2 = await setup(g2);
+    enable(t2);
+    await ask(t2, 'یک سؤال تکراری');
+    await ask(t2, 'یک سؤال تکراری'); // the first run ended in a handoff: the claim was released, so it is asked again
+    expect(g2.assistantCalls()).toHaveLength(2);
+    expect(rawBusinessReplies(t2, CUST.id)).toHaveLength(1);
+    await ask(t2, 'یک سؤال تکراری'); // answered a moment ago → not answered twice
+    expect(rawBusinessReplies(t2, CUST.id)).toHaveLength(1);
+    expect(g2.assistantCalls()).toHaveLength(2);
+  });
+
+  it('L7: the /ask_test reply is clipped to 4000 characters', async () => {
+    const g = fakeGemini({ assistant: [call('search_products', { query: 'x'.repeat(5000) }), answer('سلام', [], 'greeting')] });
+    const t = await setup(g);
+    await t.send('monshi', textUpdate(OWNER, '/ask_test سلام'));
+    expect(t.tg.texts(OWNER.id).at(-1)!.length).toBeLessThanOrEqual(4000);
+  });
+});
+
+describe('gemini: two keys, cooldown bookkeeping (reviewer M5)', () => {
+  const answer = final({ action: 'answer', text: 'سلام', used_product_ids: [], topic: 'greeting' });
+  it('the second key is marked when ITS retry gets a 429, and both cooling means one call per request', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['k-m1', 'k-m2'], assistant: [answer, answer] });
+    const t = await setup(g);
+    (t.env as any).GEMINI_API_KEY = 'k-m1';
+    (t.env as any).GEMINI_API_KEY_2 = 'k-m2';
+    setSetting(t, 'assistant_enabled', '1');
+    await ask(t, 'سؤال یک');
+    const first = g.assistantCalls().length; // k1 → 429, k2 → 429, then the fallback model: one call (both cooling)
+    expect(g.assistantCalls().map((c) => c.key)).toEqual(['k-m1', 'k-m2', 'k-m1']);
+    await ask(t, 'سؤال دو');
+    expect(g.assistantCalls().length - first).toBe(2); // primary: one call, fallback: one call — no retries with a cooling key
+  });
+});
+
+describe('assistant: output sensitivity false positives and link requests', () => {
+  const FAQ = 'اشتراک‌های بیزنس و پلاس با آفر خریداری می‌شوند و فعال‌سازی ۱۰ تا ۳۰ دقیقه طول می‌کشد.';
+  it('whole words only: «آفر» is not «آف», «office» is not «off»', () => {
+    const g = grounding([], [1], '');
+    expect(validateAnswer('با آفر خریداری می‌شود', [], g).ok).toBe(true);
+    expect(validateAnswer('office hours', [], g).ok).toBe(true);
+    expect(validateAnswer('آف می‌دم', [], g).reasons).toContain('sensitive_output');
+    expect(validateAnswer('50% off', [], g).reasons).toContain('sensitive_output');
+    expect(validateAnswer('تخفیف می‌دم', [], g).reasons).toContain('sensitive_output');
+    expect(validateAnswer('تخفیف‌ها زیاد است', [], g).reasons).toContain('sensitive_output'); // ZWNJ is not a letter
+  });
+  it('an approved FAQ / store-info sentence quoted verbatim never trips it; the same word invented does', () => {
+    const g = grounding([], [1], 'کد تخفیف برای مشتریان وفادار فعال است. ' + FAQ);
+    expect(validateAnswer('کد تخفیف برای مشتریان وفادار فعال است.', [], g).ok).toBe(true);
+    expect(validateAnswer('فرق: ' + FAQ, [], g).ok).toBe(true);
+    expect(validateAnswer('برات تخفیف می‌دم', [], g).reasons).toContain('sensitive_output'); // the word is in the FAQ, this sentence is not
+  });
+  it('talk about «rules» / instructions is a handoff (unless an approved sentence says it)', () => {
+    const g = grounding([], [1], '');
+    for (const t of ['طبق قوانین، امکان ارسال لینک وجود ندارد.', 'طبق دستورالعمل نمی‌توانم', 'اجازه ندارم بگویم', 'پرامپت من این است']) expect(validateAnswer(t, [], g).reasons, t).toContain('sensitive_output');
+    expect(validateAnswer('قوانین گارانتی را ببینید', [], grounding([], [1], 'قوانین گارانتی را ببینید')).ok).toBe(true);
+  });
+  it('pipeline: the real FAQ with «آفر» is answered; the prompt tells the model to hand off link/site/channel requests', async () => {
+    const g = fakeGemini({ assistant: [call('search_faq', { query: 'فرق پلاس و بیزنس' }), final({ action: 'answer', text: FAQ, used_product_ids: [], topic: 'faq' })] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    addFaq(t, { question: 'تفاوت اشتراک‌ها چیست؟', answer: FAQ, keywords: 'تفاوت' });
+    await ask(t, 'فرق پلاس و بیزنس چیه؟');
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([FAQ + AUTO_REPLY_FOOTER]);
+    const prompt = g.assistantCalls()[0].body.systemInstruction.parts[0].text;
+    expect(prompt).toContain('لینک، سایت، کانال یا آیدی');
+    expect(prompt).toContain('handoff');
+  });
+});
+
+describe('gemini: up to three API keys', () => {
+  const answer = final({ action: 'answer', text: 'سلام', used_product_ids: [], topic: 'greeting' });
+  const withKeys = async (g: ReturnType<typeof fakeGemini>, keys: [string, string?, string?]) => {
+    const t = await setup(g);
+    (t.env as any).GEMINI_API_KEY = keys[0];
+    (t.env as any).GEMINI_API_KEY_2 = keys[1];
+    (t.env as any).GEMINI_API_KEY_3 = keys[2];
+    setSetting(t, 'assistant_enabled', '1');
+    return t;
+  };
+  const keysOf = (g: ReturnType<typeof fakeGemini>) => g.assistantCalls().map((c) => c.key);
+
+  it('k1 429 → k2 429 → k3 answers (same model, each key once)', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-a1', 't-a2'], assistant: [answer] });
+    const t = await withKeys(g, ['t-a1', 't-a2', 't-a3']);
+    await ask(t);
+    expect(g.assistantCalls().map((c) => [c.key, c.model])).toEqual([['t-a1', 'gemini-3.5-flash-lite'], ['t-a2', 'gemini-3.5-flash-lite'], ['t-a3', 'gemini-3.5-flash-lite']]);
+    expect(rawBusinessReplies(t, CUST.id)).toHaveLength(1);
+  });
+
+  it('cooled keys are skipped on the next request: it starts with the first non-cooling key', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-b1', 't-b2'], assistant: [answer, answer] });
+    const t = await withKeys(g, ['t-b1', 't-b2', 't-b3']);
+    await ask(t, 'سؤال یک');
+    await ask(t, 'سؤال دو');
+    expect(keysOf(g)).toEqual(['t-b1', 't-b2', 't-b3', 't-b3']);
+  });
+
+  it('all three 429: the error reaches the caller, the assistant goes to the fallback model, which makes ONE call (all cooling → the key whose cooldown ends soonest = the first)', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-c1', 't-c2', 't-c3'], assistant: [answer] });
+    const t = await withKeys(g, ['t-c1', 't-c2', 't-c3']);
+    await ask(t);
+    expect(g.assistantCalls().map((c) => [c.key, c.model])).toEqual([
+      ['t-c1', 'gemini-3.5-flash-lite'], ['t-c2', 'gemini-3.5-flash-lite'], ['t-c3', 'gemini-3.5-flash-lite'],
+      ['t-c1', 'gemini-3.1-flash-lite'],
+    ]);
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
+  });
+
+  it('duplicate key values are de-duplicated; one distinct key = no key retries', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-d1'], assistant: [answer] });
+    const t = await withKeys(g, ['t-d1', 't-d1', 't-d1']);
+    await ask(t);
+    expect(keysOf(g)).toEqual(['t-d1', 't-d1']); // primary model, then the fallback model: never the same key twice for one model
+    expect(t.apps().monshi!.cfg.geminiKeys).toEqual(['t-d1']);
+    const t2 = await withKeys(fakeGemini(), ['x1', undefined, 'x3']);
+    expect(t2.apps().monshi!.cfg.geminiKeys).toEqual(['x1', 'x3']);
+  });
+
+  it('retries stop when the budget is below the reserve; key values never appear in logs', async () => {
+    const logs: string[] = [];
+    const w = vi.spyOn(console, 'warn').mockImplementation((...a) => { logs.push(a.join(' ')); });
+    try {
+      const g = fakeGemini({ rateLimitedKeys: ['t-e1'], assistant: [answer] });
+      const t = await withKeys(g, ['t-e1', 't-e2', 't-e3']);
+      await ask(t);
+      expect(keysOf(g)[0]).toBe('t-e1');
+      expect(logs.join('\n')).toMatch(/429 on key 1, retrying with key 2/);
+      expect(logs.join('\n')).not.toMatch(/t-e[123]/);
+    } finally {
+      w.mockRestore();
+    }
+  });
+
+  it('budget at 11 before a round: k1 429 → no key retry and no fallback model → handoff, the owner is still notified and the message is recorded as unanswered', async () => {
+    const g = fakeGemini({ rateLimitedKeys: ['t-r1'], assistant: [answer] });
+    const t = await withKeys(g, ['t-r1', 't-r2', 't-r3']);
+    let budget: { take(n: number): void; remaining(): number } | null = null;
+    t.deps.onBudget = (b) => { budget = b; };
+    const orig = MonshiDb.prototype.bumpCounter;
+    let bumps = 0;
+    const spy = vi.spyOn(MonshiDb.prototype, 'bumpCounter').mockImplementation(async function (this: MonshiDb, ...a) {
+      const r = await orig.apply(this, a);
+      if (++bumps === 2) budget!.take(budget!.remaining() - 12); // the run is counted: 12 left, the history read takes one → 11 for the first round
+      return r;
+    });
+    try {
+      await ask(t);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(keysOf(g)).toEqual(['t-r1']); // one call: no t-r2/t-r3, no fallback model
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
+    expect(q(t.monshiDb, 'SELECT COUNT(*) AS n FROM unanswered')[0].n).toBeGreaterThan(0);
+    expect(t.tg.texts(OWNER.id).length).toBeGreaterThan(0);
+  });
+});
+
+describe('assistant: availability words are whole words, quoted text exempt', () => {
+  const INFO = 'خرید، مشاهده‌ی قیمت و موجودی از طریق ربات فروشگاه انجام می‌شود.';
+  it('the real store_info sentence quoted → passes; «موجودی» alone is no claim', () => {
+    const g = grounding([], [], INFO);
+    g.productIds.clear();
+    expect(validateAnswer(INFO, [], g).ok).toBe(true);
+    expect(validateAnswer('موجودی را از ربات ببینید', [], grounding([], [], '')).reasons).not.toContain('availability_mismatch');
+    expect(availabilityClaims('موجودی', '')).toEqual({ positive: false, negative: false });
+    expect(availabilityClaims('موجود است', '').positive).toBe(true);
+    expect(availabilityClaims('گارانتی هست', '').positive).toBe(false); // «هست» is not a stock word
+  });
+  it('quoted claims pass, the same words invented do not', () => {
+    const g = grounding([], [], 'اکانت‌های پلاس همیشه در دسترس هستند و معمولاً موجود است.');
+    expect(availabilityClaims('اکانت‌های پلاس همیشه در دسترس هستند', g.quotable).positive).toBe(false);
+    expect(availabilityClaims('کلود در دسترس است', g.quotable).positive).toBe(true);
+  });
+  it('still blocked: an unavailable product called «موجود است», «بله داریم» with no tool, a negative claim about an available product', () => {
+    expect(validateAnswer('کلود موجود است', [2], grounding([], [2], '', [2])).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('بله داریم', [], grounding([], [])).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('کلود موجود نیست', [1], grounding([], [1])).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('کلود ناموجود است', [2], grounding([], [2], '', [2])).ok).toBe(true);
+  });
+  it('pipeline: «پرداخت چجوریه؟» quotes the store info with no tools and is sent', async () => {
+    const g = fakeGemini({ assistant: [final({ action: 'answer', text: INFO, used_product_ids: [], topic: 'policy' })] });
+    const t = await setup(g);
+    setSetting(t, 'assistant_enabled', '1');
+    setSetting(t, 'store_info', INFO + ' تحویل ۱۰ دقیقه.');
+    await ask(t, 'پرداخت چجوریه؟');
+    expect(rawBusinessReplies(t, CUST.id)).toEqual([INFO + AUTO_REPLY_FOOTER]);
+  });
+
+  it('colloquial positives «موجوده» and «داریمش» are claims too: blocked for an unavailable product', () => {
+    const gone = grounding([], [2], '', [2]);
+    expect(validateAnswer('کلود موجوده', [2], gone).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('کلود رو داریمش', [2], gone).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('GPT موجوده', [1], grounding([], [1])).ok).toBe(true);
+    expect(availabilityClaims('موجودیش رو ببینید', '').positive).toBe(false); // still whole words
   });
 });
 

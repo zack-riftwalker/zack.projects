@@ -12,6 +12,6 @@ export function normalizeChars(text: string): string {
 }
 
 export function normalizeText(text: string): string {
-  const t = normalizeChars(normalizeDigits(text));
+  const t = normalizeChars(normalizeDigits(text)).replace(/\u0640/g, ''); // kashida («هـزار») is no part of the word
   return t.split(/\s+/).filter(Boolean).join(' ').trim();
 }
