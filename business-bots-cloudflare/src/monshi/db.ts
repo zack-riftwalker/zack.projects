@@ -304,6 +304,12 @@ export class MonshiDb {
     return rows.reverse();
   }
 
+  /** Messages of this chat received since `sinceIso` (newest `limit`), oldest first — the assistant's conversation context. */
+  async getContextMessages(chatId: number, sinceIso: string, limit: number): Promise<MessageRow[]> {
+    const rows = (await this.q('SELECT direction, text, message_type FROM messages WHERE chat_id = ? AND received_at >= ? ORDER BY id DESC LIMIT ?', chatId, sinceIso, limit).all<MessageRow>()).results;
+    return rows.reverse();
+  }
+
   /** The `limit` messages of this chat stored before row `beforeRowId`, oldest first. */
   async getMessagesBefore(chatId: number, beforeRowId: number, limit: number): Promise<MessageRow[]> {
     const rows = (await this.q('SELECT direction, text, message_type FROM messages WHERE chat_id = ? AND id < ? ORDER BY id DESC LIMIT ?', chatId, beforeRowId, limit).all<MessageRow>()).results;

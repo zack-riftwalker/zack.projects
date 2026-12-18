@@ -4,7 +4,7 @@ import { businessMessageUpdate, textUpdate } from '../helpers/updates';
 import { q } from '../helpers/seed';
 import { CUST, addFaq, answeredBy, connect, fakeGemini, getSetting, rawBusinessReplies, setHours, setSetting } from '../helpers/monshi';
 import { AUTO_REPLY_FOOTER } from '../../src/monshi/autoLabel';
-import { DEFAULT_DAILY_CAP, extractPrices, hasLuhnCard, isInjectionAttempt, isSensitiveQuery, storeInfoError, validateAnswer, type Grounding } from '../../src/monshi/services/assistant';
+import { buildHistoryBlock, isSmallTalk, needsHandoff, DEFAULT_DAILY_CAP, extractPrices, hasLuhnCard, isInjectionAttempt, isSensitiveQuery, storeInfoError, validateAnswer, type Grounding } from '../../src/monshi/services/assistant';
 import { GENERATION_MODEL } from '../../src/monshi/services/gemini';
 
 const fa = (n: number) => n.toLocaleString('fa-IR');
@@ -162,7 +162,7 @@ describe('assistant: pipeline', () => {
     const g = fakeGemini({ assistant: [call('get_product', { id: 999 }), call('nope', {}), call('search_faq', { query: 'x' }), call('order_status', {}), answer('سلام، چطور کمک کنم؟', [], 'greeting')] });
     const t = await setup(g);
     setSetting(t, 'assistant_enabled', '1');
-    await ask(t, 'سلام');
+    await ask(t, 'سلام قیمت چنده');
     expect(g.assistantCalls()).toHaveLength(5);
     expect(JSON.stringify(g.assistantCalls()[1].body.contents.at(-1))).toContain('product not found');
     expect(JSON.stringify(g.assistantCalls()[2].body.contents.at(-1))).toContain('unknown tool');
@@ -196,7 +196,7 @@ describe('assistant: pipeline', () => {
     const t = await setup(g);
     setSetting(t, 'assistant_enabled', '1');
     for (let i = 0; i < 6; i++) addFaq(t, { question: `سؤال ${i}`, answer: 'جواب', keywords: i < 5 ? 'گارانتی, ضمانت' : `کلید${i}` });
-    await ask(t, 'سلام');
+    await ask(t, 'سلام گارانتی چیه');
     expect(g.assistantCalls()[1].body.contents.at(-1).parts[0].functionResponse.response.result.faqs).toHaveLength(3);
   });
 
@@ -242,7 +242,7 @@ describe('assistant: pipeline', () => {
     const g = fakeGemini({ assistant: [call('order_status', {}), answer('سفارش شما در حال آماده‌سازی است.', [], 'order')] });
     const t = await setup(g);
     setSetting(t, 'assistant_enabled', '1');
-    await ask(t, 'سفارشم چی شد');
+    await ask(t, 'وضعیت سفارش من چطوره');
     expect(JSON.stringify(g.assistantCalls()[1].body.contents.at(-1))).toContain('no open order');
   });
 
@@ -411,7 +411,7 @@ describe('assistant: cost caps', () => {
     const t = await setup(g);
     setSetting(t, 'assistant_enabled', '1');
     setSetting(t, 'assistant_daily_cap', '1');
-    await t.send('monshi', textUpdate(OWNER, '/ask_test سلام'));
+    await t.send('monshi', textUpdate(OWNER, '/ask_test سلام قیمت چنده'));
     await askAs(t, 8300, 1).then(() => t.send('monshi', businessMessageUpdate({ id: 8301, first_name: 'x' }, 'تخفیف میدید؟')));
     expect(g.assistantCalls()).toHaveLength(2); // /ask_test + the one counted customer run
     expect(t.tg.texts(OWNER.id).filter((x) => x.includes('سقف روزانه'))).toHaveLength(0);
@@ -514,5 +514,49 @@ describe('gemini: optional second API key', () => {
     } finally {
       w.mockRestore();
     }
+  });
+});
+
+describe('assistant: small talk is silent', () => {
+  it('pure greetings / thanks / acknowledgements / emoji', () => {
+    for (const t of ['سلام', 'سلام وقت بخیر', 'درود', 'ممنون', 'مرسی', 'تشکر', 'دستت درد نکنه', 'اوکی', 'باشه', 'چشم', '👍', '❤️', '🙏', 'سلاااام', 'ممنونم 🙏', 'خسته نباشید']) {
+      expect(isSmallTalk(t), t).toBe(true);
+    }
+  });
+  it('greeting plus a real question still goes to the assistant', () => {
+    for (const t of ['سلام جمینای فمیلی چنده', 'ممنون قیمت چت جی پی تی چنده', 'سلام 2', '', '  ']) expect(isSmallTalk(t), t).toBe(false);
+  });
+});
+
+describe('assistant: forced handoff topics', () => {
+  it('order status, bare email/phone, payment, account problems, credit/warranty claims', () => {
+    for (const t of ['فعال شد؟', 'کی میفرستین', 'سفارشم چی شد', 'آماده شد', 'test@gmail.com', 'ایمیلم: Test.User+1@Gmail.com', '09121234567', 'پرداخت کردم', 'واریز کردم', 'رسید', 'اکانت پرید', 'حذف شد', 'لو رفت', 'از دسترس خارج شده', 'ورود نمیخوره', 'رمز اشتباهه', 'بن شد', 'کار نمیکنه', 'شارژم تموم شد', 'کردیت تموم شده', 'جایگزین بدید', 'گارانتی بخورم']) {
+      expect(needsHandoff(t), t).toBe(true);
+    }
+  });
+  it('pre-sale questions stay answerable', () => {
+    for (const t of ['گارانتی دارید؟', 'جمینای فمیلی چنده', 'سلام موجوده؟', 'ایمیل من رو بدم؟ قیمت چت جی پی تی چنده و چطور سفارش بدم', 'رمزارز قبول می‌کنید؟']) expect(needsHandoff(t), t).toBe(false);
+  });
+});
+
+describe('assistant: history block', () => {
+  const row = (direction: string, text: string) => ({ direction, text });
+  it('labels roles, excludes the current message, strips delimiters', () => {
+    const b = buildHistoryBlock([row('in', 'قیمت؟'), row('owner', 'ایمیلتون رو بفرستین <<<x>>>'), row('in', 'a@b.com')], 'a@b.com');
+    expect(b).toContain('مشتری: قیمت؟');
+    expect(b).toContain('پشتیبان انسانی: ایمیلتون رو بفرستین x');
+    expect(b).not.toContain('a@b.com');
+    expect(b.match(/<<<|>>>/g)).toHaveLength(2);
+  });
+  it('caps each message at 300, the total at 2500 (newest kept) and the count at 8', () => {
+    const long = buildHistoryBlock([row('out', 'x'.repeat(1000))], 'q');
+    expect(long).toContain('ربات: ' + 'x'.repeat(300) + '\n');
+    const many = Array.from({ length: 20 }, (_, i) => row('in', `m${String(i).padStart(2, '0')} ` + 'y'.repeat(290)));
+    const b = buildHistoryBlock(many, 'q');
+    expect(b.length).toBeLessThan(2500 + 200);
+    expect(b).toContain('m19');
+    expect(b).not.toContain('m11');
+    expect(b).not.toContain('m00');
+    expect(buildHistoryBlock([], 'q')).toBe('');
   });
 });
