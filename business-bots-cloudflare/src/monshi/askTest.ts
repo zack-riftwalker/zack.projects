@@ -47,7 +47,7 @@ export async function handleAskTest(req: Request, env: Env, deps: Deps): Promise
   console.log('🧪 [Assistant] ask_test over HTTP, chat_id=' + chatId);
   const r = await runAssistant(monshi, q, chatId); // count: false → no cap counters, no writes
   return json({
-    action: r.action, text: r.text, topic: r.topic, why: r.why, verdict: r.verdict,
+    action: r.action, text: r.text, topic: r.topic, why: r.why, verdict: r.verdict, draft: r.draft,
     tools: r.tools.map((t) => ({ name: t.name, args: t.args, result: clip(t.result) })),
   });
 }

@@ -250,7 +250,7 @@ export function extractPrices(text: string): { values: number[]; unsafe: string[
 /** whole-word matching, Unicode-aware: «موجودی» (stock level) is not «موجود» (in stock) */
 const W = (alternatives: string): RegExp => new RegExp(`(?<![\\p{L}\\p{N}])(?:${alternatives})(?![\\p{L}\\p{N}])`, 'giu');
 /** «not available / we don't sell it» (read on text where ZWNJ is already a space) */
-const NEGATIVE_AVAILABILITY = W("ناموجود|موجود\\s*(?:نیست|نمی\\s*باشد|نمی\\s*شود)|نداریم|ارائه\\s*نمی\\s*(?:دهیم|کنیم)|نمی\\s*فروشیم|not available|out of stock|(?:don't|do not)\\s+(?:sell|have)");
+const NEGATIVE_AVAILABILITY = W("ناموجود|(?:فعلا\\s*)?در\\s*دسترس\\s*(?:نیست|نمی\\s*باشد)|موجود\\s*(?:نیست|نمی\\s*باشد|نمی\\s*شود)|نداریم|ارائه\\s*نمی\\s*(?:دهیم|کنیم)|نمی\\s*فروشیم|not available|out of stock|(?:don't|do not)\\s+(?:sell|have)");
 /** spelling groups of products the store may list as «not offered» (Persian/English); other names match as written */
 const NAME_ALIASES = [['کلاد', 'کلود', 'claude'], ['میدجرنی', 'میدجورنی', 'midjourney']];
 const NOT_OFFERED_SENTENCE = /نمی\s*(?:دهیم|فروشیم)/;
@@ -481,6 +481,8 @@ export interface AssistantResult {
   verdict: Verdict | null;
   /** why it is a handoff (empty for a validated answer) */
   why: string;
+  /** the rejected answer, validator handoffs only — for the owner's ask_test; never sent to customers */
+  draft?: string;
 }
 
 const handoff = (why: string, calls: ToolCall[] = [], topic: Topic | null = null, verdict: Verdict | null = null): AssistantResult =>
@@ -593,7 +595,7 @@ export async function runAssistant(app: MonshiApp, question: string, chatId: num
     if (!topic) return handoff('bad_topic', c.calls);
     if (out.action !== 'answer' || topic === 'sensitive') return handoff('model_handoff', c.calls, topic);
     const verdict = validateAnswer(out.text, out.used_product_ids.map(Number), g);
-    if (!verdict.ok) return handoff('validator', c.calls, topic, verdict);
+    if (!verdict.ok) return { ...handoff('validator', c.calls, topic, verdict), draft: redactCards(out.text.trim()) };
     return { action: 'answer', text: out.text.trim(), topic, tools: c.calls, verdict, why: '' };
   } catch (err: any) {
     return handoff('error: ' + String(err?.message ?? err).slice(0, 80), c.calls);

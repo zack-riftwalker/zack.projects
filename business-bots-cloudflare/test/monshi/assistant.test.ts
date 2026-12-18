@@ -65,6 +65,13 @@ describe('assistant: validator', () => {
     expect(validateAnswer('بله، موجود است', [], empty).reasons).toContain('availability_mismatch');
     expect(validateAnswer('هست', [1], gGone).reasons).toContain('unknown_product_id');
   });
+  it('«در دسترس نیست» is a negative claim: ok when not offered, still rejected for an available product', () => {
+    const info = '🚫 این‌ها را ارائه نمی‌دهیم: کلاد (Claude) و میدجرنی.';
+    const g = (ids: number[] = [], un: number[] = []) => grounding([], ids, info, un);
+    for (const t of ['متأسفانه کلاد در دسترس نیست.', 'فعلاً کلاد در دسترس نمی‌باشد']) expect(validateAnswer(t, [], g()), t).toMatchObject({ ok: true });
+    expect(validateAnswer('پلاس در دسترس نیست', [1], g([1])).reasons).toContain('availability_mismatch');
+    expect(validateAnswer('پلاس فعلا در دسترس نیست', [1], g([1])).reasons).toContain('availability_mismatch');
+  });
   it('negative claim grounded in the store info «ارائه نمی‌دهیم» line', () => {
     const info = 'ساعت کاری ۹ تا ۱۸\n🚫 این‌ها را ارائه نمی‌دهیم: کلاد (Claude) و میدجرنی.';
     const faq = '\nفعلاً فعال‌سازی کلاد را انجام نمی‌دهیم، چون احراز هویت لازم دارد.';
@@ -496,6 +503,16 @@ describe('assistant: POST /monshi/ask_test', () => {
     expect(JSON.stringify(out.tools[0].result)).toContain('2490000');
     expect(t.tg.calls).toHaveLength(0); // nothing sent to Telegram
     expect(q(t.monshiDb, 'SELECT key, value FROM app_state ORDER BY key')).toEqual(before); // no cap counters
+  });
+
+  it('validator handoff returns the rejected draft (cards redacted); answers carry no draft', async () => {
+    const g = fakeGemini({ assistant: [final({ action: 'answer', text: 'قیمت ۱٬۰۰۰٬۰۰۰ تومان کارت 6037 9971 1234 5678', used_product_ids: [], topic: 'price_stock' })] });
+    const t = await setup(g);
+    (t.env as any).ASK_TEST_TOKEN = 'secret-1-secret-1-secret-1-secret-1';
+    const out: any = await (await post(t, { q: 'قیمت؟' }, { 'x-ask-test-token': 'secret-1-secret-1-secret-1-secret-1' })).json();
+    expect(out).toMatchObject({ action: 'handoff', why: 'validator', text: '' });
+    expect(out.draft).toContain('۱٬۰۰۰٬۰۰۰');
+    expect(out.draft).not.toMatch(/6037/);
   });
 
   it('rejects a bad body (400): missing/too long q, invalid JSON; tool results are truncated', async () => {
