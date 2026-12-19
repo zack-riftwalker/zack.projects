@@ -116,7 +116,7 @@ const SMALL_TALK_WORDS = new Set(
 );
 
 const NOT_SMALL_TALK = new Set(
-  'قیمت چند چنده موجود موجوده هست دارید دارین خرید جمینای جیمینای gemini چت جی‌پی‌تی gpt chatgpt پلاس plus بیزنس business نوشن notion کلاد claude اکانت اشتراک فعال گارانتی چیه چی چطور چرا کی کجا چقدر'.split(' ').map(bare),
+  'قیمت چند چنده موجود موجوده هست دارید دارین خرید جمینای جیمینای gemini چت جی‌پی‌تی gpt chatgpt پلاس plus بیزنس business نوشن notion کلاد claude اکانت اشتراک فعال گارانتی چیه چی چطور چرا کی کجا چقدر میخوام میخواستم خواستم سوال تمدید'.split(' ').map(bare),
 );
 
 /** true = only a greeting / thanks / acknowledgement (or emoji): the assistant stays silent, the old flow runs. */
@@ -138,7 +138,7 @@ const HANDOFF_PATTERNS: RegExp[] = [
   // payment claims
   /(پرداخت|واریز|حواله|انتقال|کارت ?به ?کارت) (کردم|کرده ?ام|انجام شد|شد)/, /(^| )(رسید|فیش)( |$)/,
   // «I already bought / ordered / activate it» (a pre-sale «فعال میشه؟» stays answerable)
-  /(خرید|سفارش|پرداخت|واریز)\s*(رو|را)?\s*(زدم|کردم|دادم|انجام دادم|ثبت کردم)/, /(یه|یک)\s*(خرید|سفارش)\s*(زدم|دادم|کردم)/, /فعال(ش)?\s*(می ?کنی|می ?کنید|کنید|کن)(\s|$)/,
+  /(خرید|سفارش|پرداخت|واریز)\s*(رو|را)?\s*(زدم|کردم|دادم|انجام دادم|ثبت کردم)/, /(یه|یک)\s*(خرید|سفارش)\s*(زدم|دادم|کردم)/, /فعال(ش)?\s*(می ?کنی|می ?کنید|کنید|کن)(\s|$|[؟?!.])/,
   // account problems
   /پرید|حذف شد|لو رفت|از دسترس خارج|بن (شد|شده)|مسدود|(ورود|لاگین) (نمی ?خور|نمی ?شه|نمیشه)|وارد نمی ?شم|رمز(?! ?ارز)|پسورد|کار نمی ?کن|کار نمیده|کار نکرد/,
   // credit / charge / replacement / warranty claims (a pre-sale «گارانتی دارید؟» stays answerable)
