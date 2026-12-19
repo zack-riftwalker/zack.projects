@@ -61,17 +61,20 @@ export function matchMessage(text: string | null | undefined, products: EitaaPro
   };
   if (t.startsWith('خرید ')) {
     const p = findAny(t.slice(5));
-    return p ? { kind: 'buy', product: p } : null;
+    return p ? { kind: 'buy', product: p } : noProduct(t.slice(5));
   }
   for (const prefix of ['شرایط ', 'قیمت ']) {
     if (t.startsWith(prefix)) {
       const p = findAny(t.slice(prefix.length));
-      return p ? { kind: 'product', product: p } : null;
+      return p ? { kind: 'product', product: p } : noProduct(t.slice(prefix.length));
     }
   }
   const p = findAny(t);
-  return p ? { kind: 'product', product: p } : null;
+  return p ? { kind: 'product', product: p } : noProduct(t);
 }
+
+/** a number past the end of the menu gets the menu again, never the model */
+const noProduct = (k: string): Match => (menuNumber(k) > 0 ? { kind: 'menu' } : null);
 
 /** «5», «۵», «٥», «5️⃣» → 5; anything else → 0 */
 function menuNumber(s: string): number {

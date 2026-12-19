@@ -89,9 +89,9 @@ describe('numbers', () => {
     expect(matchMessage('2️⃣', ALL)).toEqual({ kind: 'product', product: GPT });
     expect(matchMessage('خرید ۲', ALL)).toEqual({ kind: 'buy', product: GPT });
     expect(matchMessage('قیمت 1', ALL)).toEqual({ kind: 'product', product: GEM });
-    expect(matchMessage('4', ALL)).toBeNull();
+    // a number past the end of the menu resends the menu (never the model)
     expect(matchMessage('0', ALL)).toBeNull();
-    expect(matchMessage('خرید 9', ALL)).toBeNull();
+    for (const t of ['4', '۶', '33', 'قیمت ۶', 'خرید 9']) expect(matchMessage(t, ALL), t).toEqual({ kind: 'menu' });
   });
   it('the product reply asks for «خرید <number>» when it has one', () => {
     const r = buildProductReply(GPT, menuNumberOf(ALL, GPT));

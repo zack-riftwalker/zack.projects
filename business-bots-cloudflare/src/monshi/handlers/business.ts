@@ -309,7 +309,7 @@ async function autoRespond(
       if (keywordMatch && keywordMatch.faq.id === geminiResult.faq?.id && (await gemini.faqAnswersMessage(app, text!, keywordMatch.faq, keywordMatch.score))) {
         matchedFaq = keywordMatch.faq;
       } else {
-        if (midBand && (await tryAssistant(app, chatId, msg.message_id, bcid, text, started))) return false;
+        if (await tryAssistant(app, chatId, msg.message_id, bcid, text, started)) return false;
         // mid-band price question without an FAQ → point to the sales bot instead of notifying the owner
         if (midBand && text && faq.isPriceQuery(normalizeText(text))) {
           if (await sendPriceFallback(app, chatId, msg.message_id, bcid)) return false;
