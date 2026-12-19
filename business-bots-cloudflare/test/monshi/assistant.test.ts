@@ -1034,3 +1034,24 @@ describe('assistant: live-chat fixes (off-topic, repeats, purchases, receipts, l
     expect(t.tg.texts(OWNER.id).length).toBeGreaterThan(0);
   });
 });
+
+describe('assistant: stock claims are checked per segment', () => {
+  const g = (): Grounding => ({
+    ...grounding([750000, 1480000], [1, 2], '', [1]),
+    productNames: new Map([[1, 'جمینای پرو-3ماهه'], [2, 'جمینای پرو فمیلی-3ماهه']]),
+  });
+  const ok = (a: string, ids = [1, 2]) => validateAnswer(a, ids, g());
+  it('one unavailable + one available product in one correct answer passes', () => {
+    expect(ok('اکانت جمینای پرو-3ماهه در حال حاضر ناموجود است، اما جمینای پرو فمیلی-3ماهه با قیمت ۷۵۰٬۰۰۰ تومان موجود می‌باشد.').reasons).not.toContain('availability_mismatch');
+    expect(ok('بله، جمینای پرو داریم:\n- جمینای پرو-3ماهه (پرو · ۳ ماهه): ۱٬۴۸۰٬۰۰۰ تومان (ناموجود)\n- جمینای پرو فمیلی-3ماهه (پرو فمیلی · ۳ ماهه): ۷۵۰٬۰۰۰ تومان (موجود)').reasons).not.toContain('availability_mismatch');
+    expect(ok('جمینای پرو ۳ ماهه ناموجود است. جمینای پرو فمیلی ۳ ماهه موجود است.').reasons).not.toContain('availability_mismatch');
+  });
+  it('swapped / wrong claims are still rejected', () => {
+    expect(ok('اکانت جمینای پرو-3ماهه موجود است، اما جمینای پرو فمیلی-3ماهه ناموجود می‌باشد.').reasons).toContain('availability_mismatch');
+    expect(ok('بله، جمینای پرو داریم:\n- جمینای پرو-3ماهه: ۱٬۴۸۰٬۰۰۰ تومان (موجود)\n- جمینای پرو فمیلی-3ماهه: ۷۵۰٬۰۰۰ تومان (ناموجود)').reasons).toContain('availability_mismatch');
+    expect(ok('جمینای پرو-3ماهه موجود است', [1]).reasons).toContain('availability_mismatch');
+  });
+  it('a claim naming no product falls back to all used products', () => {
+    expect(ok('موجود است').reasons).toContain('availability_mismatch');
+  });
+});

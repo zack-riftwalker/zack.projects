@@ -323,6 +323,8 @@ export interface Grounding {
   productIds: Set<number>;
   availableIds: Set<number>;
   unavailableIds: Set<number>;
+  /** product id → name as the tool returned it (lets stock claims be checked per sentence) */
+  productNames?: Map<number, string>;
   /** search_products / get_product was called this turn */
   searched?: boolean;
   /** a search_products / get_product call returned nothing: «we don't have it» may be said */
@@ -334,6 +336,9 @@ export interface Grounding {
 export const newGrounding = (): Grounding => ({ productPrices: new Map(), productIds: new Set(), availableIds: new Set(), unavailableIds: new Set(), quotable: '' });
 
 export interface Verdict { ok: boolean; reasons: string[] }
+
+/** product name for matching inside a sentence: digits/ZWNJ normalised, hyphens, dots and spaces dropped */
+const compactName = (s: string): string => normalizeText(s).toLowerCase().replace(/[\s\-–—·]+/g, '');
 
 export function validateAnswer(text: string, usedProductIds: number[], g: Grounding): Verdict {
   const reasons: string[] = [];
@@ -364,9 +369,27 @@ export function validateAnswer(text: string, usedProductIds: number[], g: Ground
   }
 
   // stock claims must match is_available of the products the answer is about
-  const { positive, negative } = availabilityClaims(text, g.quotable);
-  if (positive && !(usedProductIds.length && usedProductIds.every((id) => g.availableIds.has(id)))) reasons.push('availability_mismatch');
-  if (negative && !((usedProductIds.length && usedProductIds.every((id) => g.unavailableIds.has(id))) || (!usedProductIds.length && g.emptySearch) || (!usedProductIds.some((id) => g.availableIds.has(id)) && namesNotOfferedProduct(text, g.quotable)))) reasons.push('availability_mismatch');
+  const whole = availabilityClaims(text, g.quotable);
+  const stock = (ids: number[], positive: boolean, negative: boolean) => {
+    if (positive && !(ids.length && ids.every((id) => g.availableIds.has(id)))) reasons.push('availability_mismatch');
+    if (negative && !((ids.length && ids.every((id) => g.unavailableIds.has(id))) || (!ids.length && g.emptySearch) || (!ids.some((id) => g.availableIds.has(id)) && namesNotOfferedProduct(text, g.quotable)))) reasons.push('availability_mismatch');
+  };
+  if (whole.positive || whole.negative) {
+    // per segment (line / sentence / clause): a claim is checked against the used products named in that segment; none named → all used products
+    let anyNamed = false;
+    const unnamed: [boolean, boolean][] = [];
+    for (const seg of text.split(/[\n.،؛]+|\s(?:اما|ولی)\s/)) {
+      const c = availabilityClaims(seg, g.quotable);
+      const positive = whole.positive && c.positive, negative = whole.negative && c.negative;
+      if (!positive && !negative) continue;
+      const named = usedProductIds.filter((id) => { const n = g.productNames?.get(id); return n && compactName(seg).includes(compactName(n)); });
+      // the longest name wins: «جمینای پرو» inside «جمینای پرو فمیلی» is not a second product
+      const ids = named.filter((id) => !named.some((o) => o !== id && compactName(g.productNames!.get(o)!).includes(compactName(g.productNames!.get(id)!)) && compactName(g.productNames!.get(o)!) !== compactName(g.productNames!.get(id)!)));
+      if (ids.length) { stock(ids, positive, negative); anyNamed = true; } else unnamed.push([positive, negative]);
+    }
+    // an intro like «بله، جمینای پرو داریم:» before per-product lines only needs one available product, if the lines name the products
+    for (const [positive, negative] of unnamed) stock(usedProductIds, positive && !(anyNamed && usedProductIds.some((id) => g.availableIds.has(id))), negative);
+  }
   return { ok: reasons.length === 0, reasons: [...new Set(reasons)] };
 }
 
@@ -393,9 +416,10 @@ export interface ToolCall { name: string; args: unknown; result: unknown }
 type CatalogRows = NonNullable<Awaited<ReturnType<typeof loadEitaaProducts>>>;
 interface RunCtx { app: MonshiApp; chatId: number; g: Grounding; calls: ToolCall[]; catalog?: Promise<CatalogRows | null> }
 
-const noteProduct = (c: RunCtx, p: { id: number; price: number; compare_at_price?: number | null; is_available?: number }, extra: number[] = []): void => {
+const noteProduct = (c: RunCtx, p: { id: number; name: string; price: number; compare_at_price?: number | null; is_available?: number }, extra: number[] = []): void => {
   const g = c.g;
   g.productIds.add(p.id);
+  (g.productNames ??= new Map()).set(p.id, p.name.replace(/^[‏‎]+/, ''));
   (p.is_available === 0 ? g.unavailableIds : g.availableIds).add(p.id);
   const prices = g.productPrices.get(p.id) ?? new Set<number>();
   for (const x of [p.price, hasCompareAt(p as any) ? p.compare_at_price : null, ...extra]) if (typeof x === 'number') prices.add(x);
