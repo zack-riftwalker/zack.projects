@@ -346,7 +346,7 @@ export function validateAnswer(text: string, usedProductIds: number[], g: Ground
   if (text.length > MAX_ANSWER_CHARS) reasons.push('too_long');
   if (usedProductIds.some((id) => !g.productIds.has(id))) reasons.push('unknown_product_id');
   if (hasCardNumber(text)) reasons.push('card_number');
-  if (/اطلاعات (ثابت )?فروشگاه|ابزار|دستورالعمل|\bFAQ\b|پایگاه داده/i.test(text)) reasons.push('internal_phrase');
+  if (/اطلاعات (ثابت )?فروشگاه|دستورالعمل|\bFAQ\b|پایگاه داده/i.test(text)) reasons.push('internal_phrase');
   if (LINK_LIKE.test(text)) reasons.push('link');
   if (sensitiveOutputHits(text, g.quotable).length) reasons.push('sensitive_output');
 

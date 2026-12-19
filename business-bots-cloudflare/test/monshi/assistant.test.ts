@@ -1012,10 +1012,12 @@ describe('assistant: live-chat fixes (off-topic, repeats, purchases, receipts, l
     expect(rawBusinessReplies(t, CUST.id)).toEqual([]);
   });
 
-  it('internal phrases («اطلاعات فروشگاه», «ابزار», FAQ) are never sent', () => {
+  it('internal phrases («اطلاعات فروشگاه», FAQ) are never sent', () => {
     const g = grounding([], [1], '', [1]);
     expect(validateAnswer('در اطلاعات فروشگاه جزئیات اختصاصی جمینای پرو ثبت نشده است', [], g).reasons).toContain('internal_phrase');
     expect(validateAnswer('طبق FAQ این‌طور است', [], g).reasons).toContain('internal_phrase');
+    // «ابزار» is an ordinary word in product talk («ابزارهایی مثل گوگل فلو»)
+    expect(validateAnswer('فقط اعتبار ماهانه‌ی ابزارهایی مثل گوگل فلو بین اعضا مشترک است', [], g).reasons).not.toContain('internal_phrase');
     expect(validateAnswer('جمینای پرو ۳ماهه ناموجود است', [1], g).ok).toBe(true);
   });
 
