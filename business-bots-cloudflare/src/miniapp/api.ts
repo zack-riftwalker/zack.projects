@@ -4,6 +4,7 @@
  * + notifyAdmin with the photo).
  */
 import { InputFile } from 'grammy';
+import { CLOSED_TEXT, isClosed } from '../lib/closure';
 import { createApps, type Apps, type Deps } from '../apps';
 import type { Env } from '../env';
 import { formatJalaliLong, formatPrice, tehranDateTimeString, utcIsoNow, warrantyLengthText } from '../lib/time';
@@ -410,6 +411,7 @@ export async function handleApi(req: Request, env: Env, ctx: ExecutionContext, d
     if (path === 'catalog' && (req.method === 'GET' || req.method === 'HEAD')) return await catalog(req, apps, ctx);
     const ph = /^photo\/(\d{1,9})$/.exec(path);
     if (ph && (req.method === 'GET' || req.method === 'HEAD')) return await photo(req, apps, ctx, Number(ph[1]));
+    if ((path === 'checkout' || path === 'receipt') && req.method === 'POST' && isClosed(apps.now())) return fail(503, CLOSED_TEXT);
     if (path === 'checkout' && req.method === 'POST') return await checkout(req, apps);
     if (path === 'receipt' && req.method === 'POST') return await receipt(req, apps);
     return fail(404, MSG.notFound);

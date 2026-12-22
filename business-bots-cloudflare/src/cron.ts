@@ -1,5 +1,6 @@
 import { createApps, type Deps } from './apps';
 import type { Env } from './env';
+import { isClosed } from './lib/closure';
 import { getAppState, setAppState } from './lib/appstate';
 import { tehranParts, utcIsoNow } from './lib/time';
 import { processBroadcastBatch } from './store/broadcast';
@@ -30,6 +31,7 @@ async function guarded(name: string, fn: () => Promise<void>): Promise<void> {
 export async function runCron(env: Env, now: Date = new Date(), deps: Deps = {}): Promise<void> {
   const apps = createApps(env, deps);
   const t = tehranParts(now);
+  const closed = isClosed(now); // shop closed: no customer-facing nudges (they catch up after the reopening)
 
   // Monshi on Eitaa: the fast poller (every few seconds) does it; this tick polls only when that one is down
   if (apps.monshi) {
@@ -70,11 +72,11 @@ export async function runCron(env: Env, now: Date = new Date(), deps: Deps = {})
       await guarded('referral-rewards', () => sweepReferralRewards(store));
     }
 
-    if (t.minute % 10 === 7) {
+    if (t.minute % 10 === 7 && !closed) {
       await guarded('cart-reminders', () => sendCartReminders(store));
     }
 
-    if (t.hour === REMINDER_HOUR_TEHRAN) {
+    if (t.hour === REMINDER_HOUR_TEHRAN && !closed) {
       await guarded('reminders', async () => {
         if ((await getAppState(store.raw, 'reminders_done_day')) === t.day) return;
         const complete = await sendReminders(store);

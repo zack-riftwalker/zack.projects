@@ -5,6 +5,7 @@
 import type { MessageEntity } from 'grammy/types';
 import type { MonshiApp } from '../../apps';
 import * as rules from '../services/rules';
+import { CLOSED_HOURS, CLOSED_TEXT, isClosed } from '../../lib/closure';
 import { utcIsoNow } from '../../lib/time';
 import { EITAA_BCID } from './client';
 import {
@@ -91,6 +92,20 @@ async function sendStored(app: MonshiApp, chatId: number, built: Built): Promise
   if (rowId && id > 0) await app.db.setMessageId(rowId, id).catch(() => {});
 }
 
+/** Shop closed: only the notice, once per chat for the whole closure (no menu, keyword, «خرید» or assistant). Paused / stopped chats stay silent. */
+async function closedReply(app: MonshiApp, chatId: number, customer: Parameters<typeof rules.isChatPaused>[0]): Promise<null> {
+  if (rules.isChatPaused(customer, app.apps.now())) return null;
+  const claim = await rules.claimAutoReply(app, chatId, 'closed', CLOSED_HOURS);
+  if (!claim) return null;
+  try {
+    await sendStored(app, chatId, plain(CLOSED_TEXT));
+  } catch (err: any) {
+    console.error('❌ [Eitaa] closure notice failed:', err?.message ?? err);
+    await claim.release();
+  }
+  return null;
+}
+
 /**
  * Sends whatever the customer's message calls for. Returns the reason line for the owner's notification, or null when
  * the usual «پیام جدید» applies. Never throws: a failure is logged and the notification still goes out.
@@ -103,6 +118,7 @@ export async function autoReply(
 ): Promise<string | null> {
   let reason: string | null = null;
   try {
+    if (state && isClosed(app.apps.now())) return await closedReply(app, msg.chatId, msg.customer);
     if (!state || msg.type !== 'text' || !msg.text) return null;
     if (rules.isSensitive(msg.text, msg.type)) return null;
     const paused = rules.isChatPaused(msg.customer, app.apps.now());

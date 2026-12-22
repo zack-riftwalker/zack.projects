@@ -3,6 +3,7 @@ import type { UserFromGetMe } from 'grammy/types';
 import type { StoreApp } from '../apps';
 import { D1SessionStorage } from '../lib/session';
 import { Stage } from '../lib/wizard';
+import { CLOSED_ALERT, CLOSED_TEXT, isClosed } from '../lib/closure';
 import { isAdminId } from './config';
 import { registerAdminPanelHandler, adminPanelKeyboard, ADMIN_PANEL_LABELS, PANEL_WELCOME } from './handlers/adminPanel';
 import { announceWizard } from './handlers/announceWizard';
@@ -93,6 +94,17 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
     await next();
   });
 
+  // Shop closed: customers get the notice only. Let through: /start (customer + attribution are still recorded, see below)
+  // and a receipt from someone who began checkout before the closure (they may have already paid).
+  bot.use(async (ctx, next) => {
+    if (!isClosed(app.apps.now()) || isAdmin(ctx.from?.id)) return next();
+    const m = ctx.message;
+    if (/^\/start(@\w+)?(\s|$)/.test(m?.text ?? '')) return next();
+    if ((m?.photo || m?.document) && ctx.session?.awaitingReceiptFor) return next();
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: CLOSED_ALERT, show_alert: true });
+    else if (m) await ctx.reply(CLOSED_TEXT);
+  });
+
   // supplier prompts take their typed answer before any wizard can (SUPPLIER_PLAN.md §9.1)
   bot.use(supplierTextMiddleware(isAdmin));
 
@@ -160,6 +172,11 @@ export function createStoreBot(app: StoreApp, botInfo: UserFromGetMe): Bot<Store
         }
       }
 
+      // closed: the claim link stays unused for after the reopening
+      if (isClosed(ctx.app.apps.now())) {
+        await ctx.reply(CLOSED_TEXT);
+        return;
+      }
       if (await handleManualPurchaseStart(ctx, payload)) return;
 
       await ensureUiV2(ctx);

@@ -1,6 +1,7 @@
 /** Core of the bot: the Business connection and every customer message pipeline. */
 import type { InputFile } from 'grammy';
 import type { MonshiApp } from '../../apps';
+import { CLOSED_HOURS, CLOSED_TEXT, isClosed } from '../../lib/closure';
 import { Markup } from '../../lib/markup';
 import { normalizeText } from '../normalize';
 import * as faq from '../services/faq';
@@ -261,6 +262,22 @@ async function autoRespond(
   const started = Date.now(); // the assistant's deadline counts from here
   // 3) automation off or chat paused → store only
   if (!(await rules.isAutomationEnabled(app)) || rules.isChatPaused(customer, app.apps.now())) return false;
+
+  // 3b) shop closed: only the notice, once per chat for the whole closure. Not marked answered, and recorded as unanswered
+  // (the owner follows up from /unanswered after the holiday).
+  if (isClosed(app.apps.now())) {
+    const claim = await rules.claimAutoReply(app, chatId, 'closed', CLOSED_HOURS);
+    if (claim) {
+      try {
+        await sendReply(app, chatId, CLOSED_TEXT, bcid);
+      } catch (err: any) {
+        console.error(`Failed to send the closure notice to chat ${chatId}`, err?.message ?? err);
+        await claim.release();
+      }
+    }
+    if (text) await app.db.recordUnanswered(chatId, text, normalizeText(text), messageRowId);
+    return false;
+  }
 
   // 4) silence rule: media / sensitive content → notify the owner, no reply
   if (rules.isSensitive(text, messageType)) {
