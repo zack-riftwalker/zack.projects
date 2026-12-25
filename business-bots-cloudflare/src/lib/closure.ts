@@ -1,6 +1,6 @@
 /** Temporary «shop closed» window (Dey 1405). Constants on purpose: no DB, no admin command, it ends by itself. */
 export const CLOSED_FROM = new Date('2026-12-22T19:30:00Z'); // 1 Dey 1405, 23:00 Tehran
-export const CLOSED_UNTIL = new Date('2026-12-25T19:30:00Z'); // 4 Dey 1405, 23:00 Tehran
+export const CLOSED_UNTIL = new Date('2026-12-25T17:15:00Z'); // 4 Dey 1405, 20:45 Tehran: the owner reopened early
 /** one notice per chat is enough for the whole window */
 export const CLOSED_HOURS = (CLOSED_UNTIL.getTime() - CLOSED_FROM.getTime()) / 3_600_000;
 
